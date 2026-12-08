@@ -60,6 +60,9 @@ class QuarterlineBot:
         self._running = False
         self._recent_trades_cache: dict[str, list[dict[str, Any]]] = {}
         self._window_start_equity: dict[str, float] = {}
+        self._maker_meta: dict[str, dict[str, Any]] = {}  # order_id -> placement features for online π learning
+        self._post_fill_watch: list[dict[str, Any]] = []  # filled maker orders awaiting 30s drift check for δ
+        self._latest_p_star: dict[str, float] = {}
         self._last_snapshot_ts: float = 0.0
         self._last_state_save_ts: float = 0.0
         self._last_decision_ts: float = 0.0
@@ -202,6 +205,34 @@ class QuarterlineBot:
         for ob in books:
             all_fills.extend(self.sim.on_orderbook_snapshot(ob))
 
+        # Online maker π & δ learning from real live fills and 30s post-fill drift
+        for f in all_fills:
+            if f.execution_type == "maker" and f.order_id in self._maker_meta:
+                meta = self._maker_meta.pop(f.order_id)
+                self.brain.maker_model.update_fill_outcome(filled=True, **meta)
+                self._post_fill_watch.append(
+                    {
+                        "ticker": f.ticker,
+                        "side": f.side,
+                        "action": f.action,
+                        "fill_p_star": self._latest_p_star.get(f.ticker, f.price),
+                        "check_ts": now_mono + 30.0,
+                    }
+                )
+        # Evaluate 30s post-fill adverse selection drift δ
+        still_watching = []
+        for w in self._post_fill_watch:
+            if now_mono >= w["check_ts"]:
+                cur_p = self._latest_p_star.get(w["ticker"])
+                if cur_p is not None:
+                    # Positive adverse move = true prob moved AGAINST our filled direction
+                    is_long_yes = (w["side"] == "yes" and w["action"] == "buy") or (w["side"] == "no" and w["action"] == "sell")
+                    adverse = (w["fill_p_star"] - cur_p) if is_long_yes else (cur_p - w["fill_p_star"])
+                    self.brain.maker_model.update_adverse_selection(adverse)
+            else:
+                still_watching.append(w)
+        self._post_fill_watch = still_watching[-100:]
+
         await self._persist_fills(all_fills)
 
         # 6. Poll & process official settlements
@@ -328,8 +359,14 @@ class QuarterlineBot:
                     pending_orders=self.sim.pending_orders,
                 )
 
+                for d_tkr, diag in decision.diagnostics.items():
+                    self._latest_p_star[d_tkr] = diag.p_star
+
                 for cid in decision.cancel_order_ids:
                     self.sim.request_cancel(cid, now)
+                    meta = self._maker_meta.pop(cid, None)
+                    if meta is not None:
+                        self.brain.maker_model.update_fill_outcome(filled=False, **meta)
 
                 # Record model outputs and decisions (including holds)
                 narration_tasks = []
@@ -434,7 +471,7 @@ class QuarterlineBot:
                                     await self._persist_fills([c_fill])
                             else:
                                 ds = self.recorder.series.get(cand.series_ticker)
-                                self.sim.submit_order(
+                                oid = self.sim.submit_order(
                                     decision_ts=now,
                                     ticker=cand.ticker,
                                     series_ticker=cand.series_ticker,
@@ -450,6 +487,22 @@ class QuarterlineBot:
                                     reason=quick_reason,
                                     decision_book=self.recorder.latest_books.get(cand.ticker),
                                 )
+                                if cand.order_type == "maker" and diag is not None:
+                                    ob_cur = self.recorder.latest_books.get(cand.ticker)
+                                    ref_ask = (
+                                        (ob_cur.yes_best_ask if cand.side == "yes" else ob_cur.no_best_ask)
+                                        if cand.action == "buy"
+                                        else (ob_cur.yes_best_bid if cand.side == "yes" else ob_cur.no_best_bid)
+                                    ) if ob_cur else cand.price
+                                    self._maker_meta[oid] = {
+                                        "limit_price": cand.price,
+                                        "best_ask": ref_ask or cand.price,
+                                        "seconds_remaining": diag.seconds_remaining,
+                                        "imbalance": diag.features.imbalance,
+                                        "flow30": diag.features.flow30,
+                                        "side": cand.side,
+                                        "action": cand.action,
+                                    }
                             narration_tasks.append(
                                 (rec.id, cand.ticker, cand.kind, p_m, p_k, p_s, ne, qty, cand.price, decision.optimizer_result.expected_log_growth_gain)
                             )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import time
 from collections import deque
@@ -12,6 +13,7 @@ from typing import Any
 
 import httpx
 import numpy as np
+import websockets
 
 # Per CF Benchmarks RTI Methodology v17.0 (Sept 21, 2026)
 DEVIATION_FROM_MID = {
@@ -236,37 +238,87 @@ class ProxyIndexFeed:
         self.latest_price: dict[str, float] = {}
         self.latest_ts: dict[str, float] = {}
         self.latest_venues: dict[str, int] = {}
-        self.history: dict[str, deque[tuple[float, float]]] = {c: deque(maxlen=4000) for c in self.coins}
+        self.history: dict[str, deque[tuple[float, float]]] = {c: deque(maxlen=1200) for c in self.coins}
         self.basis: dict[str, BasisTracker] = {c: BasisTracker() for c in self.coins}
         self._client: httpx.AsyncClient | None = None
         self._running = False
         self._task: asyncio.Task[None] | None = None
+        self._ws_task: asyncio.Task[None] | None = None
 
     def add_coin(self, coin: str) -> None:
         c = coin.upper()
         if c not in self.coins:
             self.coins.add(c)
-            self.history[c] = deque(maxlen=4000)
+            self.history[c] = deque(maxlen=1200)
             self.basis[c] = BasisTracker()
 
     async def start(self) -> None:
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=6.0, headers={"User-Agent": "QUARTERLINE-Proxy/0.1"})
+            self._client = httpx.AsyncClient(timeout=6.0, headers={"User-Agent": "QUARTERLINE-Proxy/0.2"})
         self._running = True
         await self.poll_once()
         self._task = asyncio.create_task(self._loop())
+        self._ws_task = asyncio.create_task(self._coinbase_ws_loop())
 
     async def stop(self) -> None:
         self._running = False
-        if self._task:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+        for t in (self._task, self._ws_task):
+            if t:
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
         if self._client:
             await self._client.aclose()
             self._client = None
+
+    async def _coinbase_ws_loop(self) -> None:
+        """Free public Coinbase Exchange WebSocket for sub-100ms best bid/ask updates."""
+        rev_pairs = {v: k for k, v in COINBASE_PAIRS.items()}
+        while self._running:
+            try:
+                product_ids = [COINBASE_PAIRS[c] for c in self.coins if c in COINBASE_PAIRS]
+                if not product_ids:
+                    await asyncio.sleep(5.0)
+                    continue
+                async with websockets.connect(
+                    "wss://ws-feed.exchange.coinbase.com",
+                    ping_interval=20,
+                    ping_timeout=10,
+                    open_timeout=10,
+                ) as ws:
+                    await ws.send(
+                        json.dumps({"type": "subscribe", "product_ids": product_ids, "channels": ["ticker"]})
+                    )
+                    async for raw in ws:
+                        if not self._running:
+                            break
+                        msg = json.loads(raw)
+                        if msg.get("type") != "ticker":
+                            continue
+                        coin = rev_pairs.get(msg.get("product_id", ""))
+                        bb = float(msg.get("best_bid") or 0)
+                        ba = float(msg.get("best_ask") or 0)
+                        bbs = float(msg.get("best_bid_size") or 0.1)
+                        bas = float(msg.get("best_ask_size") or 0.1)
+                        if coin and bb > 0 and ba > bb:
+                            now = time.time()
+                            prev = self._books.get((coin, "coinbase"))
+                            bids = [(bb, bbs)] + ([lvl for lvl in prev.bids[1:20] if lvl[0] < bb] if prev else [])
+                            asks = [(ba, bas)] + ([lvl for lvl in prev.asks[1:20] if lvl[0] > ba] if prev else [])
+                            self._books[(coin, "coinbase")] = VenueOrderbook("coinbase", coin, bids, asks, now)
+                            coin_books = [b for (c, _), b in self._books.items() if c == coin]
+                            price, n_venues, _ = compute_cf_rti_proxy(coin, coin_books, now_ts=now)
+                            if price is not None:
+                                self.latest_price[coin] = price
+                                self.latest_ts[coin] = now
+                                self.latest_venues[coin] = n_venues
+                                self.history.setdefault(coin, deque(maxlen=1200)).append((now, price))
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                await asyncio.sleep(3.0)
 
     async def _loop(self) -> None:
         while self._running:

@@ -34,15 +34,14 @@ class KappaArmState:
 
     def sample_thompson(self, rng: np.random.Generator) -> float:
         """Sample posterior mean from Normal-Inverse-Gamma conjugate prior."""
-        # Weakly informative prior centered at 0 with prior_n = 4, prior_var = 0.0025
-        prior_n = 4.0
-        prior_var = 0.0025
+        # Stabilized weakly informative prior (prior_n=12 prevents 1-window whipsaw to kappa=2.0x)
+        prior_n = 12.0
+        prior_var = 0.0010
         post_n = prior_n + self.n_windows
         post_mean = (self.n_windows * self.mean_log_ret) / post_n
         ss = prior_n * prior_var + self.m2
         alpha = 0.5 * post_n
         beta = 0.5 * ss
-        # Sample variance from Inverse-Gamma(alpha, beta)
         sigma2 = 1.0 / max(1e-9, float(rng.gamma(alpha, 1.0 / max(beta, 1e-9))))
         return float(rng.normal(post_mean, math.sqrt(sigma2 / post_n)))
 
