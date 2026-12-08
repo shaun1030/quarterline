@@ -244,6 +244,7 @@ class ProxyIndexFeed:
         self._running = False
         self._task: asyncio.Task[None] | None = None
         self._ws_task: asyncio.Task[None] | None = None
+        self._kraken_ws_task: asyncio.Task[None] | None = None
 
     def add_coin(self, coin: str) -> None:
         c = coin.upper()
@@ -254,15 +255,16 @@ class ProxyIndexFeed:
 
     async def start(self) -> None:
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=6.0, headers={"User-Agent": "QUARTERLINE-Proxy/0.2"})
+            self._client = httpx.AsyncClient(timeout=6.0, headers={"User-Agent": "QUARTERLINE-Proxy/0.3"})
         self._running = True
         await self.poll_once()
         self._task = asyncio.create_task(self._loop())
         self._ws_task = asyncio.create_task(self._coinbase_ws_loop())
+        self._kraken_ws_task = asyncio.create_task(self._kraken_ws_loop())
 
     async def stop(self) -> None:
         self._running = False
-        for t in (self._task, self._ws_task):
+        for t in (self._task, self._ws_task, self._kraken_ws_task):
             if t:
                 t.cancel()
                 try:
@@ -272,6 +274,55 @@ class ProxyIndexFeed:
         if self._client:
             await self._client.aclose()
             self._client = None
+
+    async def _kraken_ws_loop(self) -> None:
+        """Free public Kraken WS v2 real-time ticker/best-bid-ask stream for BTC/ETH/SOL/XRP."""
+        kraken_v2 = {"BTC": "BTC/USD", "ETH": "ETH/USD", "SOL": "SOL/USD", "XRP": "XRP/USD"}
+        rev_v2 = {v: k for k, v in kraken_v2.items()}
+        while self._running:
+            try:
+                symbols = [kraken_v2[c] for c in self.coins if c in kraken_v2]
+                if not symbols:
+                    await asyncio.sleep(5.0)
+                    continue
+                async with websockets.connect(
+                    "wss://ws.kraken.com/v2",
+                    ping_interval=20,
+                    ping_timeout=10,
+                    open_timeout=10,
+                ) as ws:
+                    await ws.send(
+                        json.dumps({"method": "subscribe", "params": {"channel": "ticker", "symbol": symbols}})
+                    )
+                    async for raw in ws:
+                        if not self._running:
+                            break
+                        msg = json.loads(raw)
+                        if msg.get("channel") != "ticker" or not isinstance(msg.get("data"), list):
+                            continue
+                        for row in msg["data"]:
+                            coin = rev_v2.get(row.get("symbol", ""))
+                            bb = float(row.get("bid") or 0)
+                            ba = float(row.get("ask") or 0)
+                            bbs = float(row.get("bid_qty") or 0.1)
+                            bas = float(row.get("ask_qty") or 0.1)
+                            if coin and bb > 0 and ba > bb:
+                                now = time.time()
+                                prev = self._books.get((coin, "kraken"))
+                                bids = [(bb, bbs)] + ([lvl for lvl in prev.bids[1:20] if lvl[0] < bb] if prev else [])
+                                asks = [(ba, bas)] + ([lvl for lvl in prev.asks[1:20] if lvl[0] > ba] if prev else [])
+                                self._books[(coin, "kraken")] = VenueOrderbook("kraken", coin, bids, asks, now)
+                                coin_books = [b for (c, _), b in self._books.items() if c == coin]
+                                price, n_venues, _ = compute_cf_rti_proxy(coin, coin_books, now_ts=now)
+                                if price is not None:
+                                    self.latest_price[coin] = price
+                                    self.latest_ts[coin] = now
+                                    self.latest_venues[coin] = n_venues
+                                    self.history.setdefault(coin, deque(maxlen=1200)).append((now, price))
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                await asyncio.sleep(3.0)
 
     async def _coinbase_ws_loop(self) -> None:
         """Free public Coinbase Exchange WebSocket for sub-100ms best bid/ask updates."""

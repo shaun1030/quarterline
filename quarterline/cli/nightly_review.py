@@ -34,10 +34,17 @@ async def run_nightly_review() -> dict[str, Any]:
     taker_fills = [f for f in fills if f.execution_type == "taker"]
     maker_fills = [f for f in fills if f.execution_type == "maker"]
 
-    # Baseline replay of current champion
+    # Baseline replay of current champion at both standard L and 2x latency stress test (L_stress)
     baseline = await run_replay(
         starting_bankroll=settings.starting_bankroll,
         latency_seconds=settings.sim_latency_seconds,
+        num_scenarios=1000,
+        seed=42,
+    )
+    stress_lat = settings.sim_latency_seconds * 2.0
+    baseline_stress = await run_replay(
+        starting_bankroll=settings.starting_bankroll,
+        latency_seconds=stress_lat,
         num_scenarios=1000,
         seed=42,
     )
@@ -61,13 +68,26 @@ async def run_nightly_review() -> dict[str, Any]:
             seed=42,
             brain_overrides=cfg,
         )
-        improved = rep.total_log_growth_singles > baseline.total_log_growth_singles + 1e-6
+        rep_stress = await run_replay(
+            starting_bankroll=settings.starting_bankroll,
+            latency_seconds=stress_lat,
+            num_scenarios=1000,
+            seed=42,
+            brain_overrides=cfg,
+        )
+        # Challenger must beat champion at BOTH standard L and 2x latency stress L to be registered
+        improved = (
+            rep.total_log_growth_singles > baseline.total_log_growth_singles + 1e-6
+            and rep_stress.total_log_growth_singles > baseline_stress.total_log_growth_singles + 1e-6
+        )
         evaluated.append(
             {
                 "version": ver,
                 "config": cfg,
                 "replay_log_growth": round(rep.total_log_growth_singles, 6),
+                "stress_2x_log_growth": round(rep_stress.total_log_growth_singles, 6),
                 "baseline_log_growth": round(baseline.total_log_growth_singles, 6),
+                "baseline_stress_2x_log_growth": round(baseline_stress.total_log_growth_singles, 6),
                 "fees_paid": round(rep.fees_paid, 4),
                 "num_fills": rep.num_fills,
                 "registered_as_challenger": improved,
