@@ -193,7 +193,7 @@ class MarketRecorder:
                     if tid in self._seen_trade_ids:
                         continue
                     self._seen_trade_ids.add(tid)
-                    if len(self._seen_trade_ids) > 50000:
+                    if len(self._seen_trade_ids) > 5000:
                         self._seen_trade_ids.clear()
                     new_trades_out.append(tr)
                     ts_sec = int(tr["ts"].timestamp())

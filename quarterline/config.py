@@ -28,8 +28,9 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.openai.com/v1"
     llm_model: str = "gpt-4o-mini"
 
-    # Optimizer & governance
-    num_scenarios: int = 4000
+    # Optimizer & governance (1000 scenarios default fits comfortably in 0.1 vCPU / 256MB Free Sandbox)
+    num_scenarios: int = 1000
+    decision_interval_seconds: float = 2.0
     combo_initial_markup: float = 0.10
     promotion_min_windows: int = 200
     promotion_p_value: float = 0.05

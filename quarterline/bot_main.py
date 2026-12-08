@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import logging
 import math
@@ -61,6 +62,8 @@ class QuarterlineBot:
         self._window_start_equity: dict[str, float] = {}
         self._last_snapshot_ts: float = 0.0
         self._last_state_save_ts: float = 0.0
+        self._last_decision_ts: float = 0.0
+        self._last_gc_ts: float = 0.0
 
     async def load_persisted_state(self) -> None:
         """Reload ledger, open positions, resting orders, and brain parameters on boot."""
@@ -270,8 +273,9 @@ class QuarterlineBot:
         if settled_results_map:
             self.ledger.settle_combos(settled_results_map)
 
-        # 7. Run unified QUARTERLINE Brain decision when new books arrived
-        if books:
+        # 7. Run unified QUARTERLINE Brain decision when new books arrived (throttled to fit 0.1 vCPU)
+        if books and (now_mono - self._last_decision_ts) >= settings.decision_interval_seconds:
+            self._last_decision_ts = now_mono
             contexts: list[MarketSnapshotContext] = []
             for tkr, m in list(self.recorder.active_markets.items()):
                 ob = self.recorder.latest_books.get(tkr)
@@ -476,6 +480,15 @@ class QuarterlineBot:
         if (now_mono - self._last_state_save_ts) >= 15.0:
             self._last_state_save_ts = now_mono
             await self.save_persisted_state()
+
+        # 9. Evict expired market caches & run GC every 2 minutes to stay well under 256MB RAM
+        if (now_mono - self._last_gc_ts) >= 120.0:
+            self._last_gc_ts = now_mono
+            keep_tickers = set(self.recorder.active_markets.keys()) | set(self.recorder._pending_settlement.keys()) | {k[0] for k in self.ledger.positions.keys()}
+            for cache in (self._recent_trades_cache, self.recorder.latest_books, self.brain._prev_spread, self.brain._window_training_rows):
+                for old_k in [k for k in list(cache.keys()) if k not in keep_tickers]:
+                    cache.pop(old_k, None)
+            gc.collect()
 
     async def run_forever(self) -> None:
         await init_db()

@@ -140,15 +140,20 @@ def solve_joint_log_growth(
     markets: list[MarketInput],
     corr_matrix: np.ndarray,
     kappa: float = 1.0,
-    num_scenarios: int = 4000,
+    num_scenarios: int = 1000,
     combo_candidates: list[Any] | None = None,
     seed: int | None = None,
+    precomputed_scenarios: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> OptimizerResult:
     """Maximize E[ln(W_after(x))] jointly over all candidate actions across all live markets."""
     if cash <= 0.01 or not markets:
         return OptimizerResult([], 0.0, math.log(max(cash, 1e-6)), math.log(max(cash, 1e-6)), np.zeros((num_scenarios, len(markets))))
 
-    p_draws, outcomes = draw_gaussian_copula_scenarios(markets, corr_matrix, num_scenarios=num_scenarios, seed=seed)
+    if precomputed_scenarios is not None:
+        p_draws, outcomes = precomputed_scenarios
+        num_scenarios = outcomes.shape[0]
+    else:
+        p_draws, outcomes = draw_gaussian_copula_scenarios(markets, corr_matrix, num_scenarios=num_scenarios, seed=seed)
 
     # Baseline wealth in each scenario J: cash + payoff of existing held positions
     w0 = np.full(num_scenarios, float(cash), dtype=float)
@@ -413,7 +418,7 @@ def solve_joint_log_growth(
         jac=True,
         bounds=bounds,
         constraints=constraints,
-        options={"maxiter": 80, "ftol": 1e-9},
+        options={"maxiter": 60, "ftol": 1e-9},
     )
 
     x_opt = np.maximum(0.0, res.x) if res.success or (-res.fun > base_obj) else x0

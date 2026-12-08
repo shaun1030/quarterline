@@ -451,27 +451,28 @@ class QuarterlineBrain:
 
         corr = self.estimate_coin_correlation_matrix(coins_for_corr)
 
-        # Build 2-leg combo candidates from top live markets using shared copula
-        combo_cands = []
-        if len(opt_markets) >= 2:
-            # Preview outcomes with same seed to price 2-leg combos consistently
-            _, preview_outcomes = (None, None)
-            from quarterline.brain.optimizer import draw_gaussian_copula_scenarios
+        # Draw Gaussian copula scenarios ONCE and share between combo pricing and joint optimizer
+        from quarterline.brain.optimizer import draw_gaussian_copula_scenarios
 
-            _, preview_outcomes = draw_gaussian_copula_scenarios(
+        precomp = None
+        combo_cands = []
+        if opt_markets:
+            p_draws, outcomes = draw_gaussian_copula_scenarios(
                 opt_markets, corr, num_scenarios=self.num_scenarios, seed=seed
             )
-            tkr_idx = {m.ticker: i for i, m in enumerate(opt_markets)}
-            for m1, m2 in list(itertools.combinations(opt_markets[:4], 2))[:3]:
-                s1 = "yes" if m1.p_star >= 0.5 else "no"
-                s2 = "yes" if m2.p_star >= 0.5 else "no"
-                cc = self.combo_estimator.estimate_combo(
-                    [{"ticker": m1.ticker, "side": s1}, {"ticker": m2.ticker, "side": s2}],
-                    tkr_idx,
-                    preview_outcomes,
-                )
-                if cc is not None:
-                    combo_cands.append(cc)
+            precomp = (p_draws, outcomes)
+            if len(opt_markets) >= 2:
+                tkr_idx = {m.ticker: i for i, m in enumerate(opt_markets)}
+                for m1, m2 in list(itertools.combinations(opt_markets[:4], 2))[:3]:
+                    s1 = "yes" if m1.p_star >= 0.5 else "no"
+                    s2 = "yes" if m2.p_star >= 0.5 else "no"
+                    cc = self.combo_estimator.estimate_combo(
+                        [{"ticker": m1.ticker, "side": s1}, {"ticker": m2.ticker, "side": s2}],
+                        tkr_idx,
+                        outcomes,
+                    )
+                    if cc is not None:
+                        combo_cands.append(cc)
 
         opt_res = solve_joint_log_growth(
             cash=effective_cash,
@@ -481,6 +482,7 @@ class QuarterlineBrain:
             num_scenarios=self.num_scenarios,
             combo_candidates=combo_cands,
             seed=seed,
+            precomputed_scenarios=precomp,
         )
 
         return BrainDecision(
