@@ -44,9 +44,11 @@ class Settings(BaseSettings):
     def async_database_url(self) -> str:
         url = self.database_url.strip()
         if url.startswith("postgres://"):
-            return url.replace("postgres://", "postgresql+asyncpg://", 1)
+            return url.replace("postgres://", "postgresql+psycopg://", 1)
         if url.startswith("postgresql://") and "+asyncpg" not in url and "+psycopg" not in url:
-            return url.replace("postgresql://", "postgresql+asyncpg://", 1)
+            return url.replace("postgresql://", "postgresql+psycopg://", 1)
+        if url.startswith("postgresql+asyncpg://") and "sslmode=" in url:
+            return url.replace("postgresql+asyncpg://", "postgresql+psycopg://", 1)
         return url
 
 
