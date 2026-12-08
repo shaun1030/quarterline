@@ -1,0 +1,451 @@
+"""Section 3.6: Joint Log-Growth Convex Optimizer with J=4,000 Gaussian-copula scenarios.
+
+Zero hard-coded trading limits (no max bet, no min bet, no edge threshold constant, no daily loss stop).
+All sizing, entries, early exits, hedges, maker orders, two-sided quotes, and combos fall out of
+maximizing E[ln(W_after(x))] subject strictly to physical constraints (cash >= 0, depth, held qty).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+from scipy import optimize, stats
+
+from quarterline.sim.fees import calculate_fee
+
+
+@dataclass
+class MarketInput:
+    ticker: str
+    series_ticker: str
+    coin: str
+    p_star: float
+    n_eff: float
+    yes_ask: float | None
+    yes_ask_depth: float
+    no_ask: float | None
+    no_ask_depth: float
+    yes_bid: float | None
+    yes_bid_depth: float
+    no_bid: float | None
+    no_bid_depth: float
+    held_yes: float = 0.0
+    held_no: float = 0.0
+    fee_type: str = "quadratic"
+    fee_multiplier: float = 1.0
+    maker_multiplier: float = 0.0
+    # Maker model inputs
+    maker_yes_price: float | None = None
+    maker_yes_fill_prob: float = 0.0
+    maker_no_price: float | None = None
+    maker_no_fill_prob: float = 0.0
+    maker_sell_yes_price: float | None = None
+    maker_sell_yes_fill_prob: float = 0.0
+    maker_sell_no_price: float | None = None
+    maker_sell_no_fill_prob: float = 0.0
+    adverse_selection_delta: float = 0.015
+
+
+@dataclass
+class CandidateAction:
+    kind: str         # "taker_buy_yes", "taker_buy_no", "taker_sell_yes", "taker_sell_no",
+                      # "maker_buy_yes", "maker_buy_no", "maker_sell_yes", "maker_sell_no", "combo_buy"
+    ticker: str
+    series_ticker: str
+    side: str         # "yes" or "no"
+    action: str       # "buy" or "sell"
+    order_type: str   # "taker", "maker", "combo"
+    price: float
+    max_qty: float    # physical bound only (visible depth or held contracts or cash/price)
+    cash_per_unit: float  # cash consumed per contract (positive for buy, negative for sell)
+    payoff_vec: np.ndarray  # net terminal wealth change per contract across J scenarios
+    estimated: bool = False
+    legs: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class OptimizerResult:
+    selected_actions: list[tuple[CandidateAction, float]]
+    expected_log_growth_gain: float
+    baseline_expected_log_wealth: float
+    optimized_expected_log_wealth: float
+    outcomes_matrix: np.ndarray  # (J, M)
+
+
+def ensure_psd_correlation(corr: np.ndarray) -> np.ndarray:
+    """Project a symmetric matrix to a valid positive-definite correlation matrix."""
+    n = corr.shape[0]
+    if n <= 1:
+        return np.ones((n, n), dtype=float)
+    sym = 0.5 * (corr + corr.T)
+    eigvals, eigvecs = np.linalg.eigh(sym)
+    eigvals = np.maximum(eigvals, 1e-4)
+    psd = eigvecs @ np.diag(eigvals) @ eigvecs.T
+    d = np.sqrt(np.maximum(np.diag(psd), 1e-8))
+    psd = psd / np.outer(d, d)
+    np.fill_diagonal(psd, 1.0)
+    return psd
+
+
+def draw_gaussian_copula_scenarios(
+    markets: list[MarketInput],
+    corr_matrix: np.ndarray,
+    num_scenarios: int = 4000,
+    seed: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Draw J joint scenarios:
+    1. Each market's true probability p_i ~ Beta(p*_i * n_eff_i, (1 - p*_i) * n_eff_i).
+    2. Correlated uniform draws via Gaussian copula -> binary outcomes Y_{j,i} = 1[U_{j,i} <= p_{j,i}].
+
+    Returns (probs_matrix (J, M), outcomes_matrix (J, M)).
+    """
+    m = len(markets)
+    if m == 0:
+        return np.zeros((num_scenarios, 0)), np.zeros((num_scenarios, 0))
+
+    rng = np.random.default_rng(seed)
+    psd_corr = ensure_psd_correlation(corr_matrix)
+    chol = np.linalg.cholesky(psd_corr)
+
+    # Correlated standard normals -> uniforms via Phi
+    z = rng.standard_normal((num_scenarios, m)) @ chol.T
+    u = stats.norm.cdf(z)
+
+    # Draw true probabilities from each market's Beta posterior
+    p_draws = np.empty((num_scenarios, m), dtype=float)
+    for i, mk in enumerate(markets):
+        p_c = max(1e-4, min(1.0 - 1e-4, mk.p_star))
+        a = max(0.5, p_c * mk.n_eff)
+        b = max(0.5, (1.0 - p_c) * mk.n_eff)
+        p_draws[:, i] = rng.beta(a, b, size=num_scenarios)
+
+    outcomes = (u <= p_draws).astype(float)
+    return p_draws, outcomes
+
+
+def _marginal_taker_fee_per_contract(price: float, fee_multiplier: float, fee_type: str) -> float:
+    if (fee_type or "quadratic").lower() in ("none", "zero", "free") or fee_multiplier <= 0:
+        return 0.0
+    # Smooth marginal rate + small buffer for per-order cent rounding
+    return float(fee_multiplier * 0.07 * price * (1.0 - price))
+
+
+def solve_joint_log_growth(
+    *,
+    cash: float,
+    markets: list[MarketInput],
+    corr_matrix: np.ndarray,
+    kappa: float = 1.0,
+    num_scenarios: int = 4000,
+    combo_candidates: list[Any] | None = None,
+    seed: int | None = None,
+) -> OptimizerResult:
+    """Maximize E[ln(W_after(x))] jointly over all candidate actions across all live markets."""
+    if cash <= 0.01 or not markets:
+        return OptimizerResult([], 0.0, math.log(max(cash, 1e-6)), math.log(max(cash, 1e-6)), np.zeros((num_scenarios, len(markets))))
+
+    p_draws, outcomes = draw_gaussian_copula_scenarios(markets, corr_matrix, num_scenarios=num_scenarios, seed=seed)
+
+    # Baseline wealth in each scenario J: cash + payoff of existing held positions
+    w0 = np.full(num_scenarios, float(cash), dtype=float)
+    for i, mk in enumerate(markets):
+        if mk.held_yes > 0:
+            w0 += mk.held_yes * outcomes[:, i]
+        if mk.held_no > 0:
+            w0 += mk.held_no * (1.0 - outcomes[:, i])
+
+    w0 = np.maximum(w0, 1e-6)
+    base_obj = float(np.mean(np.log(w0)))
+
+    # Build full candidate action set (physical bounds ONLY)
+    actions: list[CandidateAction] = []
+    rng_maker = np.random.default_rng((seed + 17) if seed is not None else None)
+
+    for i, mk in enumerate(markets):
+        y_vec = outcomes[:, i]
+        n_vec = 1.0 - y_vec
+
+        # 1. Taker BUY YES
+        if mk.yes_ask is not None and 0.001 <= mk.yes_ask <= 0.999 and mk.yes_ask_depth > 0:
+            fee_u = _marginal_taker_fee_per_contract(mk.yes_ask, mk.fee_multiplier, mk.fee_type)
+            cost_u = mk.yes_ask + fee_u
+            if cost_u < 1.0:
+                max_q = min(mk.yes_ask_depth, cash / max(cost_u, 1e-4))
+                actions.append(
+                    CandidateAction(
+                        kind="taker_buy_yes",
+                        ticker=mk.ticker,
+                        series_ticker=mk.series_ticker,
+                        side="yes",
+                        action="buy",
+                        order_type="taker",
+                        price=mk.yes_ask,
+                        max_qty=max_q,
+                        cash_per_unit=cost_u,
+                        payoff_vec=y_vec - cost_u,
+                    )
+                )
+
+        # 2. Taker BUY NO
+        if mk.no_ask is not None and 0.001 <= mk.no_ask <= 0.999 and mk.no_ask_depth > 0:
+            fee_u = _marginal_taker_fee_per_contract(mk.no_ask, mk.fee_multiplier, mk.fee_type)
+            cost_u = mk.no_ask + fee_u
+            if cost_u < 1.0:
+                max_q = min(mk.no_ask_depth, cash / max(cost_u, 1e-4))
+                actions.append(
+                    CandidateAction(
+                        kind="taker_buy_no",
+                        ticker=mk.ticker,
+                        series_ticker=mk.series_ticker,
+                        side="no",
+                        action="buy",
+                        order_type="taker",
+                        price=mk.no_ask,
+                        max_qty=max_q,
+                        cash_per_unit=cost_u,
+                        payoff_vec=n_vec - cost_u,
+                    )
+                )
+
+        # 3. Taker SELL YES (early exit on held YES)
+        if mk.held_yes > 1e-6 and mk.yes_bid is not None and mk.yes_bid > 0 and mk.yes_bid_depth > 0:
+            fee_u = _marginal_taker_fee_per_contract(mk.yes_bid, mk.fee_multiplier, mk.fee_type)
+            net_proceeds = mk.yes_bid - fee_u
+            max_q = min(mk.held_yes, mk.yes_bid_depth)
+            actions.append(
+                CandidateAction(
+                    kind="taker_sell_yes",
+                    ticker=mk.ticker,
+                    series_ticker=mk.series_ticker,
+                    side="yes",
+                    action="sell",
+                    order_type="taker",
+                    price=mk.yes_bid,
+                    max_qty=max_q,
+                    cash_per_unit=-net_proceeds,
+                    payoff_vec=net_proceeds - y_vec,
+                )
+            )
+
+        # 4. Taker SELL NO (early exit on held NO)
+        if mk.held_no > 1e-6 and mk.no_bid is not None and mk.no_bid > 0 and mk.no_bid_depth > 0:
+            fee_u = _marginal_taker_fee_per_contract(mk.no_bid, mk.fee_multiplier, mk.fee_type)
+            net_proceeds = mk.no_bid - fee_u
+            max_q = min(mk.held_no, mk.no_bid_depth)
+            actions.append(
+                CandidateAction(
+                    kind="taker_sell_no",
+                    ticker=mk.ticker,
+                    series_ticker=mk.series_ticker,
+                    side="no",
+                    action="sell",
+                    order_type="taker",
+                    price=mk.no_bid,
+                    max_qty=max_q,
+                    cash_per_unit=-net_proceeds,
+                    payoff_vec=net_proceeds - n_vec,
+                )
+            )
+
+        # 5. Resting Maker BUY YES (modeled with fill prob π and adverse selection δ)
+        if mk.maker_yes_price is not None and mk.maker_yes_fill_prob > 0.01:
+            q_p = mk.maker_yes_price
+            maker_fee_u = mk.maker_multiplier * 0.0175 * q_p * (1.0 - q_p)
+            cost_u = q_p + maker_fee_u
+            # Adverse selection shifts conditional probability against us when filled
+            p_adv = np.clip(p_draws[:, i] - mk.adverse_selection_delta, 1e-4, 1.0 - 1e-4)
+            filled_mask = rng_maker.random(num_scenarios) < mk.maker_yes_fill_prob
+            y_adv = (rng_maker.random(num_scenarios) < p_adv).astype(float)
+            # Blend correlated outcome with adverse selection shift when filled
+            payoff_if_filled = np.where(filled_mask, (y_vec * (1.0 - mk.adverse_selection_delta) + y_adv * mk.adverse_selection_delta) - cost_u, 0.0)
+            # Exact adverse selection expected payoff: E[Y | filled] = p - delta
+            payoff_if_filled = np.where(filled_mask, np.clip(y_vec - mk.adverse_selection_delta, 0.0, 1.0) - cost_u, 0.0)
+            max_q = cash / max(cost_u, 1e-4)
+            actions.append(
+                CandidateAction(
+                    kind="maker_buy_yes",
+                    ticker=mk.ticker,
+                    series_ticker=mk.series_ticker,
+                    side="yes",
+                    action="buy",
+                    order_type="maker",
+                    price=q_p,
+                    max_qty=max_q,
+                    cash_per_unit=cost_u,
+                    payoff_vec=payoff_if_filled,
+                )
+            )
+
+        # 6. Resting Maker BUY NO (allows simultaneous two-sided quoting YES + NO)
+        if mk.maker_no_price is not None and mk.maker_no_fill_prob > 0.01:
+            q_p = mk.maker_no_price
+            maker_fee_u = mk.maker_multiplier * 0.0175 * q_p * (1.0 - q_p)
+            cost_u = q_p + maker_fee_u
+            filled_mask = rng_maker.random(num_scenarios) < mk.maker_no_fill_prob
+            payoff_if_filled = np.where(filled_mask, np.clip(n_vec - mk.adverse_selection_delta, 0.0, 1.0) - cost_u, 0.0)
+            max_q = cash / max(cost_u, 1e-4)
+            actions.append(
+                CandidateAction(
+                    kind="maker_buy_no",
+                    ticker=mk.ticker,
+                    series_ticker=mk.series_ticker,
+                    side="no",
+                    action="buy",
+                    order_type="maker",
+                    price=q_p,
+                    max_qty=max_q,
+                    cash_per_unit=cost_u,
+                    payoff_vec=payoff_if_filled,
+                )
+            )
+
+        # 7. Passive Maker SELL YES / NO on held positions
+        if mk.held_yes > 1e-6 and mk.maker_sell_yes_price is not None and mk.maker_sell_yes_fill_prob > 0.01:
+            q_p = mk.maker_sell_yes_price
+            maker_fee_u = mk.maker_multiplier * 0.0175 * q_p * (1.0 - q_p)
+            net_p = q_p - maker_fee_u
+            filled_mask = rng_maker.random(num_scenarios) < mk.maker_sell_yes_fill_prob
+            # If our sell fills, adverse selection means true YES prob moved UP by delta
+            payoff_if_filled = np.where(filled_mask, net_p - np.clip(y_vec + mk.adverse_selection_delta, 0.0, 1.0), 0.0)
+            actions.append(
+                CandidateAction(
+                    kind="maker_sell_yes",
+                    ticker=mk.ticker,
+                    series_ticker=mk.series_ticker,
+                    side="yes",
+                    action="sell",
+                    order_type="maker",
+                    price=q_p,
+                    max_qty=mk.held_yes,
+                    cash_per_unit=-net_p,
+                    payoff_vec=payoff_if_filled,
+                )
+            )
+
+        if mk.held_no > 1e-6 and mk.maker_sell_no_price is not None and mk.maker_sell_no_fill_prob > 0.01:
+            q_p = mk.maker_sell_no_price
+            maker_fee_u = mk.maker_multiplier * 0.0175 * q_p * (1.0 - q_p)
+            net_p = q_p - maker_fee_u
+            filled_mask = rng_maker.random(num_scenarios) < mk.maker_sell_no_fill_prob
+            payoff_if_filled = np.where(filled_mask, net_p - np.clip(n_vec + mk.adverse_selection_delta, 0.0, 1.0), 0.0)
+            actions.append(
+                CandidateAction(
+                    kind="maker_sell_no",
+                    ticker=mk.ticker,
+                    series_ticker=mk.series_ticker,
+                    side="no",
+                    action="sell",
+                    order_type="maker",
+                    price=q_p,
+                    max_qty=mk.held_no,
+                    cash_per_unit=-net_p,
+                    payoff_vec=payoff_if_filled,
+                )
+            )
+
+    # 8. Estimated Combo Candidates (Section 3.7)
+    for cc in combo_candidates or []:
+        cost_u = cc.estimated_buy_price
+        if 0.01 <= cost_u <= 0.98:
+            actions.append(
+                CandidateAction(
+                    kind="combo_buy",
+                    ticker="+".join(f"{l['ticker']}:{l['side']}" for l in cc.legs),
+                    series_ticker="COMBO",
+                    side="yes",
+                    action="buy",
+                    order_type="combo",
+                    price=cost_u,
+                    max_qty=cash / max(cost_u, 1e-4),
+                    cash_per_unit=cost_u,
+                    payoff_vec=cc.scenario_outcomes - cost_u,
+                    estimated=True,
+                    legs=cc.legs,
+                )
+            )
+
+    if not actions:
+        return OptimizerResult([], 0.0, base_obj, base_obj, outcomes)
+
+    # Pre-filter strictly non-positive gradient at x=0 (since objective is concave, if d/dx_k <= 0 at x=0
+    # and actions are non-negative, we still keep any positive-gradient candidates for joint optimization).
+    # Note: we check gradient at x=0: g_k(0) = mean(payoff_k / w0).
+    P_all = np.column_stack([a.payoff_vec for a in actions])  # (J, K)
+    grad0 = np.mean(P_all / w0[:, None], axis=0)
+    active_idx = [idx for idx in range(len(actions)) if grad0[idx] > 1e-7]
+
+    if not active_idx:
+        return OptimizerResult([], 0.0, base_obj, base_obj, outcomes)
+
+    active_actions = [actions[i] for i in active_idx]
+    P = P_all[:, active_idx]  # (J, K_active)
+    cash_costs = np.array([max(0.0, a.cash_per_unit) for a in active_actions], dtype=float)
+    bounds = [(0.0, a.max_qty) for a in active_actions]
+
+    def neg_obj_and_grad(x: np.ndarray) -> tuple[float, np.ndarray]:
+        w = w0 + P @ x
+        if np.any(w <= 1e-6):
+            # Smooth barrier preventing ruin in any scenario
+            return 1e9, np.zeros_like(x)
+        val = -float(np.mean(np.log(w)))
+        grad = -np.mean(P / w[:, None], axis=0)
+        return val, grad
+
+    constraints = []
+    if np.any(cash_costs > 0):
+        constraints.append(
+            {
+                "type": "ineq",
+                "fun": lambda x: float(cash - np.dot(cash_costs, x)),
+                "jac": lambda x: -cash_costs,
+            }
+        )
+
+    x0 = np.zeros(len(active_actions), dtype=float)
+    res = optimize.minimize(
+        neg_obj_and_grad,
+        x0,
+        method="SLSQP",
+        jac=True,
+        bounds=bounds,
+        constraints=constraints,
+        options={"maxiter": 80, "ftol": 1e-9},
+    )
+
+    x_opt = np.maximum(0.0, res.x) if res.success or (-res.fun > base_obj) else x0
+    # Apply Appetite Bandit multiplier κ and re-project onto physical constraints
+    x_scaled = x_opt * float(max(0.05, kappa))
+    for i, a in enumerate(active_actions):
+        x_scaled[i] = min(x_scaled[i], a.max_qty)
+    total_buy_cash = float(np.dot(cash_costs, x_scaled))
+    if total_buy_cash > cash * 0.999 and total_buy_cash > 0:
+        x_scaled *= (cash * 0.999) / total_buy_cash
+
+    w_after = w0 + P @ x_scaled
+    if np.any(w_after <= 1e-6):
+        # Backtrack scaling if kappa > 1 pushed into a ruin scenario
+        scale = 0.5
+        while scale > 0.05 and np.any(w0 + P @ (x_scaled * scale) <= 1e-6):
+            scale *= 0.5
+        x_scaled *= scale
+        w_after = w0 + P @ x_scaled
+
+    opt_obj = float(np.mean(np.log(np.maximum(w_after, 1e-6))))
+    gain = max(0.0, opt_obj - base_obj)
+
+    selected: list[tuple[CandidateAction, float]] = []
+    for a, qty in zip(active_actions, x_scaled):
+        q_round = round(float(qty), 2)
+        if q_round >= 0.01:
+            selected.append((a, q_round))
+
+    return OptimizerResult(
+        selected_actions=selected,
+        expected_log_growth_gain=gain,
+        baseline_expected_log_wealth=base_obj,
+        optimized_expected_log_wealth=opt_obj,
+        outcomes_matrix=outcomes,
+    )

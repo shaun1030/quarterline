@@ -1,0 +1,522 @@
+"""24/7 QUARTERLINE autonomous paper-trading + recording loop (survives restarts via DB state)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import signal
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import select
+
+from quarterline.brain.engine import MarketSnapshotContext, QuarterlineBrain
+from quarterline.config import settings
+from quarterline.data.kalshi_client import KalshiPublicClient
+from quarterline.data.perp_feed import PerpLeadLagFeed
+from quarterline.data.proxy_index import ProxyIndexFeed
+from quarterline.data.recorder import MarketRecorder
+from quarterline.db.models import (
+    AnomalyLog,
+    BotState,
+    ComboRecord,
+    DecisionRecord,
+    ModelOutput,
+    PaperFill,
+    PortfolioSnapshot,
+    PromotionLog,
+    SettlementRecord,
+)
+from quarterline.db.session import init_db, session_scope
+from quarterline.llm.client import AsyncLLMHelper
+from quarterline.sim.ledger import PaperLedger
+from quarterline.sim.simulator import PaperExchangeSimulator, SimFill
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("quarterline.bot")
+
+
+class QuarterlineBot:
+    def __init__(self) -> None:
+        self.kalshi = KalshiPublicClient()
+        self.proxy_feed = ProxyIndexFeed()
+        self.perp_feed = PerpLeadLagFeed()
+        self.recorder = MarketRecorder(self.kalshi, self.proxy_feed, self.perp_feed)
+        self.ledger = PaperLedger(starting_bankroll=settings.starting_bankroll)
+        self.sim = PaperExchangeSimulator(self.ledger, latency_seconds=settings.sim_latency_seconds)
+        self.brain = QuarterlineBrain(
+            starting_bankroll=settings.starting_bankroll,
+            num_scenarios=settings.num_scenarios,
+            combo_initial_markup=settings.combo_initial_markup,
+        )
+        self.llm = AsyncLLMHelper()
+        self._running = False
+        self._recent_trades_cache: dict[str, list[dict[str, Any]]] = {}
+        self._window_start_equity: dict[str, float] = {}
+        self._last_snapshot_ts: float = 0.0
+        self._last_state_save_ts: float = 0.0
+
+    async def load_persisted_state(self) -> None:
+        """Reload ledger, open positions, resting orders, and brain parameters on boot."""
+        async with session_scope() as session:
+            led_row = await session.get(BotState, "ledger")
+            if led_row and led_row.value_json:
+                self.ledger = PaperLedger.from_dict(json.loads(led_row.value_json))
+                self.sim.ledger = self.ledger
+                logger.info("Restored ledger: cash=$%.2f, open_positions=%d", self.ledger.cash, len(self.ledger.positions))
+
+            sim_row = await session.get(BotState, "simulator")
+            if sim_row and sim_row.value_json:
+                self.sim.load_state(json.loads(sim_row.value_json))
+                logger.info("Restored simulator: resting_orders=%d", len(self.sim.resting_orders))
+
+            brain_row = await session.get(BotState, "brain")
+            if brain_row and brain_row.value_json:
+                self.brain.load_state(json.loads(brain_row.value_json))
+                logger.info(
+                    "Restored brain: champion=%s, kappa=%.2f",
+                    self.brain.governance.champion_version,
+                    self.brain.bandit.active_kappa,
+                )
+
+    async def save_persisted_state(self) -> None:
+        now = datetime.now(timezone.utc)
+        payloads = {
+            "ledger": self.ledger.to_dict(),
+            "simulator": self.sim.to_dict(),
+            "brain": self.brain.to_dict(),
+            "health": {
+                "kalshi_requests": self.kalshi.request_count,
+                "kalshi_errors": self.kalshi.error_count,
+                "kalshi_429s": self.kalshi.rate_limit_hits,
+                "kalshi_rtt_ms": round(self.kalshi.last_rtt_ms, 1),
+                "perp_venue": self.perp_feed.active_venue,
+                "proxy_venues": dict(self.proxy_feed.latest_venues),
+                "llm_status": self.llm.last_status,
+                "active_markets": len(self.recorder.active_markets),
+                "updated_at": now.isoformat(),
+            },
+        }
+        async with session_scope() as session:
+            for k, val in payloads.items():
+                row = await session.get(BotState, k)
+                if row is None:
+                    row = BotState(key=k, value_json=json.dumps(val), updated_at=now)
+                    session.add(row)
+                else:
+                    row.value_json = json.dumps(val)
+                    row.updated_at = now
+
+    async def _persist_fills(self, fills: list[SimFill]) -> None:
+        if not fills:
+            return
+        async with session_scope() as session:
+            for f in fills:
+                session.add(
+                    PaperFill(
+                        order_id=f.order_id,
+                        ts=f.ts,
+                        decision_ts=f.decision_ts,
+                        ticker=f.ticker,
+                        series_ticker=f.series_ticker,
+                        side=f.side,
+                        action=f.action,
+                        execution_type=f.execution_type,
+                        contracts=f.contracts,
+                        price=f.price,
+                        fee=f.fee,
+                        realized_pnl=f.realized_pnl,
+                        estimated=f.estimated,
+                        model_version=f.model_version,
+                        reason=f.reason,
+                    )
+                )
+
+    async def _narrate_and_update_decision(
+        self,
+        decision_id: int,
+        ticker: str,
+        action_desc: str,
+        p_model: float,
+        p_mkt: float,
+        p_star: float,
+        n_eff: float,
+        contracts: float,
+        price: float,
+        elg: float,
+    ) -> None:
+        """Background non-blocking LLM trade narration (never delays trading)."""
+        try:
+            text = await self.llm.narrate_trade(
+                ticker=ticker,
+                action_desc=action_desc,
+                p_model=p_model,
+                p_mkt=p_mkt,
+                p_star=p_star,
+                n_eff=n_eff,
+                contracts=contracts,
+                price=price,
+                expected_log_growth=elg,
+            )
+            async with session_scope() as session:
+                row = await session.get(DecisionRecord, decision_id)
+                if row is not None:
+                    row.reason = text
+        except Exception:
+            pass
+
+    async def step_once(self) -> None:
+        now = datetime.now(timezone.utc)
+        now_mono = time.monotonic()
+
+        # 1. Refresh universe every 10 minutes
+        await self.recorder.refresh_universe()
+
+        # 2. Update brain vol mixers from latest proxy ticks
+        for coin, price in list(self.proxy_feed.latest_price.items()):
+            ts = self.proxy_feed.latest_ts.get(coin, time.time())
+            self.brain.on_proxy_tick(coin, price, ts)
+
+        # 3. Poll due Kalshi markets & trades
+        books, new_trades = await self.recorder.poll_due_markets()
+
+        # 4. Feed public trades into simulator (advances maker queues)
+        all_fills: list[SimFill] = []
+        for tr in new_trades:
+            tkr = tr["ticker"]
+            self._recent_trades_cache.setdefault(tkr, []).append(tr)
+            if len(self._recent_trades_cache[tkr]) > 200:
+                self._recent_trades_cache[tkr] = self._recent_trades_cache[tkr][-200:]
+            all_fills.extend(self.sim.on_public_trade(tr))
+
+        # 5. Feed orderbook snapshots into simulator (executes latency-matured orders & cancels)
+        for ob in books:
+            all_fills.extend(self.sim.on_orderbook_snapshot(ob))
+
+        await self._persist_fills(all_fills)
+
+        # 6. Poll & process official settlements
+        settled_markets = await self.recorder.poll_settlements()
+        settled_results_map: dict[str, str] = {}
+        for sm in settled_markets:
+            tkr = sm["ticker"]
+            res = sm["result"]
+            settled_results_map[tkr] = res
+            self.sim.cancel_all_for_market(tkr)
+            pre_eq = self._window_start_equity.pop(
+                tkr, self.ledger.equity_summary(self.recorder.latest_books)["total_equity_singles"]
+            )
+            payout, pnl = self.ledger.settle_market(tkr, res)
+            post_eq = self.ledger.equity_summary(self.recorder.latest_books)["total_equity_singles"]
+            w_lr = math.log(max(post_eq, 1e-6) / max(pre_eq, 1e-6))
+
+            ds = self.recorder.series.get(sm["series_ticker"])
+            coin = ds.underlying if ds else None
+            ct: datetime = sm["close_time"]
+            proxy_avg = None
+            if coin and ct:
+                proxy_avg, _ = self.proxy_feed.get_window_average(coin, ct.timestamp() - 60.0, ct.timestamp())
+
+            learn_out = self.brain.on_market_settled(
+                ticker=tkr,
+                series_ticker=sm["series_ticker"],
+                coin=coin,
+                official_result=res,
+                official_value=sm["expiration_value"],
+                proxy_60s_avg=proxy_avg,
+                target_k=sm["floor_strike"],
+                window_log_return=w_lr,
+            )
+
+            async with session_scope() as session:
+                existing_s = (
+                    await session.execute(select(SettlementRecord).where(SettlementRecord.ticker == tkr))
+                ).scalar_one_or_none()
+                if existing_s is None:
+                    session.add(
+                        SettlementRecord(
+                            ticker=tkr,
+                            series_ticker=sm["series_ticker"],
+                            settled_at=now,
+                            result=res,
+                            official_value=sm["expiration_value"],
+                            proxy_60s_avg=proxy_avg,
+                            basis_error=learn_out["basis_error"],
+                            payout=payout,
+                            realized_pnl=pnl,
+                            window_log_return=w_lr,
+                            estimated=False,
+                        )
+                    )
+                if learn_out["promotion"]:
+                    p = learn_out["promotion"]
+                    session.add(
+                        PromotionLog(
+                            old_champion=p["old_champion"],
+                            new_champion=p["new_champion"],
+                            shared_windows=p["shared_windows"],
+                            p_value=p["p_value"],
+                            before_stats_json=json.dumps(p["before_stats"]),
+                            after_stats_json=json.dumps(p["after_stats"]),
+                        )
+                    )
+
+        if settled_results_map:
+            self.ledger.settle_combos(settled_results_map)
+
+        # 7. Run unified QUARTERLINE Brain decision when new books arrived
+        if books:
+            contexts: list[MarketSnapshotContext] = []
+            for tkr, m in list(self.recorder.active_markets.items()):
+                ob = self.recorder.latest_books.get(tkr)
+                if ob is None:
+                    continue
+                ds = self.recorder.series.get(m["series_ticker"])
+                coin = ds.underlying if ds else None
+                ct: datetime = m["close_time"]
+                rem = (ct - now).total_seconds()
+                if rem <= 1.0:
+                    continue
+                self._window_start_equity.setdefault(
+                    tkr, self.ledger.equity_summary(self.recorder.latest_books)["total_equity_singles"]
+                )
+                obs_avg = None
+                if coin and rem <= 60.0:
+                    obs_avg, _ = self.proxy_feed.get_window_average(coin, ct.timestamp() - 60.0, now.timestamp())
+
+                contexts.append(
+                    MarketSnapshotContext(
+                        ticker=tkr,
+                        series_ticker=m["series_ticker"],
+                        coin=coin,
+                        model_mode=ds.model_mode if ds else "microstructure_only",
+                        open_time=m["open_time"],
+                        close_time=ct,
+                        target_k=m["floor_strike"],
+                        fee_type=ds.fee_type if ds else "quadratic",
+                        fee_multiplier=ds.fee_multiplier if ds else 1.0,
+                        maker_multiplier=ds.maker_multiplier if ds else 0.0,
+                        orderbook=ob,
+                        recent_trades=self._recent_trades_cache.get(tkr, []),
+                        proxy_price=self.proxy_feed.latest_price.get(coin) if coin else None,
+                        proxy_staleness_s=self.proxy_feed.get_staleness(coin) if coin else 0.0,
+                        observed_60s_avg=obs_avg,
+                        perp_price=self.perp_feed.latest_price.get(coin) if coin else None,
+                        perp_ret5=self.perp_feed.get_recent_return(coin, 5.0) if coin else 0.0,
+                        perp_ret30=self.perp_feed.get_recent_return(coin, 30.0) if coin else 0.0,
+                        btc_ret5=self.proxy_feed.get_recent_return("BTC", 5.0),
+                        btc_ret30=self.proxy_feed.get_recent_return("BTC", 30.0),
+                    )
+                )
+
+            if contexts:
+                decision = self.brain.decide(
+                    now=now,
+                    contexts=contexts,
+                    ledger=self.ledger,
+                    resting_orders=self.sim.resting_orders,
+                )
+
+                for cid in decision.cancel_order_ids:
+                    self.sim.request_cancel(cid, now)
+
+                # Record model outputs and decisions (including holds)
+                narration_tasks = []
+                async with session_scope() as session:
+                    for tkr, d in decision.diagnostics.items():
+                        session.add(
+                            ModelOutput(
+                                ticker=tkr,
+                                series_ticker=d.series_ticker,
+                                ts=now,
+                                seconds_remaining=d.seconds_remaining,
+                                proxy_price=d.proxy_price,
+                                target_k=d.target_k,
+                                sigma=d.sigma,
+                                mu=d.mu,
+                                nu=d.nu,
+                                p_model=d.p_model,
+                                p_mkt=d.p_mkt,
+                                p_star=d.p_star,
+                                n_eff=d.n_eff,
+                                imbalance=d.features.imbalance,
+                                flow30=d.features.flow30,
+                                flow120=d.features.flow120,
+                                perp_basis=d.features.perp_basis,
+                                perp_ret5=d.features.perp_ret5,
+                                btc_ret5=d.features.btc_ret5,
+                                btc_ret30=d.features.btc_ret30,
+                                kappa=decision.kappa,
+                                model_version=decision.model_version,
+                                expected_log_growth=decision.optimizer_result.expected_log_growth_gain,
+                            )
+                        )
+
+                    if not decision.optimizer_result.selected_actions:
+                        for tkr in decision.diagnostics:
+                            session.add(
+                                DecisionRecord(
+                                    ts=now,
+                                    ticker=tkr,
+                                    action_type="hold",
+                                    side="",
+                                    contracts=0.0,
+                                    expected_log_growth=0.0,
+                                    kappa=decision.kappa,
+                                    model_version=decision.model_version,
+                                    reason="Expected log-growth gain after fees is zero; holding.",
+                                    estimated=False,
+                                )
+                            )
+                    else:
+                        for cand, qty in decision.optimizer_result.selected_actions:
+                            diag = decision.diagnostics.get(cand.ticker)
+                            p_m = diag.p_model if diag else 0.5
+                            p_k = diag.p_mkt if diag else 0.5
+                            p_s = diag.p_star if diag else 0.5
+                            ne = diag.n_eff if diag else 10.0
+                            quick_reason = (
+                                f"{cand.kind} {qty:.2f} @ ${cand.price:.3f} "
+                                f"(p*={p_s:.1%}, mkt={p_k:.1%}, ΔE[ln W]=+{decision.optimizer_result.expected_log_growth_gain*100:.3f}%)"
+                            )
+                            rec = DecisionRecord(
+                                ts=now,
+                                ticker=cand.ticker,
+                                action_type=cand.kind,
+                                side=cand.side,
+                                contracts=qty,
+                                limit_price=cand.price,
+                                expected_log_growth=decision.optimizer_result.expected_log_growth_gain,
+                                kappa=decision.kappa,
+                                model_version=decision.model_version,
+                                reason=quick_reason,
+                                estimated=cand.estimated,
+                            )
+                            session.add(rec)
+                            await session.flush()
+
+                            if cand.order_type == "combo":
+                                res_c = self.sim.execute_estimated_combo(
+                                    decision_ts=now,
+                                    legs=cand.legs,
+                                    contracts=qty,
+                                    entry_price=cand.price,
+                                    markup_v=self.brain.combo_estimator.markup_v,
+                                    model_version=decision.model_version,
+                                    reason=quick_reason,
+                                )
+                                if res_c:
+                                    combo_obj, c_fill = res_c
+                                    session.add(
+                                        ComboRecord(
+                                            id=combo_obj.combo_id,
+                                            ts=now,
+                                            legs_json=json.dumps(combo_obj.legs),
+                                            contracts=combo_obj.contracts,
+                                            entry_price=combo_obj.entry_price,
+                                            current_exit_value=combo_obj.current_exit_value,
+                                            markup_v=combo_obj.markup_v,
+                                            status="open",
+                                            estimated=True,
+                                        )
+                                    )
+                                    await self._persist_fills([c_fill])
+                            else:
+                                ds = self.recorder.series.get(cand.series_ticker)
+                                self.sim.submit_order(
+                                    decision_ts=now,
+                                    ticker=cand.ticker,
+                                    series_ticker=cand.series_ticker,
+                                    side=cand.side,
+                                    action=cand.action,
+                                    order_type=cand.order_type,
+                                    contracts=qty,
+                                    limit_price=cand.price if cand.order_type == "maker" else None,
+                                    fee_type=ds.fee_type if ds else "quadratic",
+                                    fee_multiplier=ds.fee_multiplier if ds else 1.0,
+                                    maker_multiplier=ds.maker_multiplier if ds else 0.0,
+                                    model_version=decision.model_version,
+                                    reason=quick_reason,
+                                    decision_book=self.recorder.latest_books.get(cand.ticker),
+                                )
+                            narration_tasks.append(
+                                (rec.id, cand.ticker, cand.kind, p_m, p_k, p_s, ne, qty, cand.price, decision.optimizer_result.expected_log_growth_gain)
+                            )
+
+                # Fire-and-forget async LLM narration (never blocks trading loop)
+                for args in narration_tasks[:4]:
+                    asyncio.create_task(self._narrate_and_update_decision(*args))
+
+        # 8. Periodic PortfolioSnapshot (every 10s) & BotState persistence (every 15s)
+        if (now_mono - self._last_snapshot_ts) >= 10.0:
+            self._last_snapshot_ts = now_mono
+            eq = self.ledger.equity_summary(self.recorder.latest_books)
+            async with session_scope() as session:
+                session.add(
+                    PortfolioSnapshot(
+                        ts=now,
+                        cash=eq["cash"],
+                        open_value_bid=eq["open_positions_value_bid"],
+                        total_equity_singles=eq["total_equity_singles"],
+                        total_equity_all=eq["total_equity_all"],
+                        realized_pnl_singles=eq["realized_pnl_singles"],
+                        realized_pnl_all=eq["realized_pnl_all"],
+                        fees_paid=eq["fees_paid"],
+                        kappa=self.brain.bandit.active_kappa,
+                    )
+                )
+
+        if (now_mono - self._last_state_save_ts) >= 15.0:
+            self._last_state_save_ts = now_mono
+            await self.save_persisted_state()
+
+    async def run_forever(self) -> None:
+        await init_db()
+        await self.load_persisted_state()
+        await self.kalshi.start()
+        await self.proxy_feed.start()
+        await self.perp_feed.start()
+        self._running = True
+        logger.info("QUARTERLINE Paper Bot started (bankroll=$%.2f, latency=%.1fs)", self.ledger.cash, self.sim.latency_seconds)
+
+        try:
+            while self._running:
+                t0 = time.monotonic()
+                try:
+                    await self.step_once()
+                except Exception as exc:
+                    logger.exception("Step error: %s", exc)
+                    try:
+                        async with session_scope() as session:
+                            session.add(AnomalyLog(category="bot_loop", severity="error", message=str(exc)[:400]))
+                    except Exception:
+                        pass
+                dt = time.monotonic() - t0
+                await asyncio.sleep(max(0.15, 0.5 - dt))
+        finally:
+            await self.save_persisted_state()
+            await self.perp_feed.stop()
+            await self.proxy_feed.stop()
+            await self.kalshi.close()
+            logger.info("QUARTERLINE Paper Bot stopped cleanly.")
+
+
+def main() -> None:
+    bot = QuarterlineBot()
+
+    def _stop(*_: Any) -> None:
+        bot._running = False
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    asyncio.run(bot.run_forever())
+
+
+if __name__ == "__main__":
+    main()

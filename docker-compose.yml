@@ -1,0 +1,51 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: quarterline
+      POSTGRES_PASSWORD: quarterline_local_dev
+      POSTGRES_DB: quarterline
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U quarterline"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile.bot
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+asyncpg://quarterline:quarterline_local_dev@postgres:5432/quarterline
+      STARTING_BANKROLL: ${STARTING_BANKROLL:-500}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.openai.com/v1}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      RAW_RETENTION_DAYS: ${RAW_RETENTION_DAYS:-14}
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://quarterline:quarterline_local_dev@postgres:5432/quarterline
+      STARTING_BANKROLL: ${STARTING_BANKROLL:-500}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:-quarterline}
+      RAW_RETENTION_DAYS: ${RAW_RETENTION_DAYS:-14}
+    restart: unless-stopped
+
+volumes:
+  pgdata:

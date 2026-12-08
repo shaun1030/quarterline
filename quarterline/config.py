@@ -1,0 +1,53 @@
+"""Application configuration loaded exclusively from environment variables."""
+
+from __future__ import annotations
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    database_url: str = "sqlite+aiosqlite:///./data/quarterline.db"
+    starting_bankroll: float = 500.0
+    dashboard_password: str = "quarterline"
+
+    # Kalshi public REST (no auth key is ever used)
+    kalshi_base_url: str = "https://external-api.kalshi.com/trade-api/v2"
+    kalshi_fallback_url: str = "https://api.elections.kalshi.com/trade-api/v2"
+
+    # Simulator latency in seconds (measured RTT ~0.04s + 1s poll + 0.46s pessimistic margin)
+    sim_latency_seconds: float = 1.5
+    fee_rounding_precision: float = 0.01  # $0.01 conservative whole-cent ceil (matches published table)
+
+    # Retention for raw 1s snapshots and proxy ticks
+    raw_retention_days: int = 14
+
+    # Optional LLM API (non-decision tasks only)
+    llm_api_key: str = ""
+    llm_base_url: str = "https://api.openai.com/v1"
+    llm_model: str = "gpt-4o-mini"
+
+    # Optimizer & governance
+    num_scenarios: int = 4000
+    combo_initial_markup: float = 0.10
+    promotion_min_windows: int = 200
+    promotion_p_value: float = 0.05
+
+    # Discovery & polling intervals
+    discovery_interval_seconds: int = 600
+    poll_interval_early_seconds: float = 5.0
+    poll_interval_late_seconds: float = 1.0
+    late_window_threshold_seconds: float = 120.0
+
+    @property
+    def async_database_url(self) -> str:
+        url = self.database_url.strip()
+        if url.startswith("postgres://"):
+            return url.replace("postgres://", "postgresql+asyncpg://", 1)
+        if url.startswith("postgresql://") and "+asyncpg" not in url and "+psycopg" not in url:
+            return url.replace("postgresql://", "postgresql+asyncpg://", 1)
+        return url
+
+
+settings = Settings()

@@ -1,0 +1,522 @@
+"""Unified QUARTERLINE Brain Engine: EXACT same decision function called live and in replay."""
+
+from __future__ import annotations
+
+import itertools
+import math
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+import numpy as np
+
+from quarterline.brain.bandit import AppetiteBandit
+from quarterline.brain.combos import ComboEstimator
+from quarterline.brain.features import MarketFeatures, extract_market_features
+from quarterline.brain.governance import ModelGovernance
+from quarterline.brain.kernel import settlement_average_probability
+from quarterline.brain.maker_model import MakerExecutionModel
+from quarterline.brain.optimizer import MarketInput, OptimizerResult, solve_joint_log_growth
+from quarterline.brain.pooling import FTRLLogOddsPooler
+from quarterline.brain.posterior import ConfidencePosterior
+from quarterline.brain.volatility import MultiHorizonVolatilityMixer
+from quarterline.data.kalshi_client import ParsedOrderbook
+from quarterline.data.proxy_index import BasisTracker
+from quarterline.sim.ledger import PaperLedger
+from quarterline.sim.simulator import PendingOrder, RestingOrder
+
+
+@dataclass
+class MarketSnapshotContext:
+    ticker: str
+    series_ticker: str
+    coin: str | None
+    model_mode: str  # "settlement_kernel" or "microstructure_only"
+    open_time: datetime
+    close_time: datetime
+    target_k: float | None
+    fee_type: str
+    fee_multiplier: float
+    maker_multiplier: float
+    orderbook: ParsedOrderbook
+    recent_trades: list[dict[str, Any]]
+    proxy_price: float | None
+    proxy_staleness_s: float
+    observed_60s_avg: float | None
+    perp_price: float | None
+    perp_ret5: float
+    perp_ret30: float
+    btc_ret5: float
+    btc_ret30: float
+
+
+@dataclass
+class MarketModelDiagnostics:
+    ticker: str
+    series_ticker: str
+    seconds_remaining: float
+    proxy_price: float | None
+    target_k: float | None
+    sigma: float
+    mu: float
+    nu: float
+    p_model: float
+    p_mkt: float
+    p_star: float
+    n_eff: float
+    features: MarketFeatures
+    feature_vector: np.ndarray
+
+
+@dataclass
+class BrainDecision:
+    ts: datetime
+    kappa: float
+    model_version: str
+    diagnostics: dict[str, MarketModelDiagnostics]
+    optimizer_result: OptimizerResult
+    cancel_order_ids: list[str] = field(default_factory=list)
+
+
+class QuarterlineBrain:
+    """Single source-of-truth trading brain shared identically by live bot and replay engine."""
+
+    def __init__(
+        self,
+        starting_bankroll: float = 500.0,
+        num_scenarios: int = 4000,
+        combo_initial_markup: float = 0.10,
+    ) -> None:
+        self.num_scenarios = num_scenarios
+        self.vol_mixers: dict[str, MultiHorizonVolatilityMixer] = {}
+        self.basis_trackers: dict[str, BasisTracker] = {}
+        self.poolers: dict[str, FTRLLogOddsPooler] = {}
+        self.posteriors: dict[str, ConfidencePosterior] = {}
+        self.maker_model = MakerExecutionModel()
+        self.combo_estimator = ComboEstimator(initial_v=combo_initial_markup)
+        self.bandit = AppetiteBandit(starting_bankroll=starting_bankroll)
+        self.governance = ModelGovernance()
+
+        # Rolling per-coin returns for Gaussian copula correlation matrix
+        self._coin_returns: dict[str, deque[tuple[int, float]]] = {}
+        self._prev_spread: dict[str, float] = {}
+        # Training buffer per active market: stores sampled feature vectors for online FTRL update on settlement
+        self._window_training_rows: dict[str, list[tuple[np.ndarray, float, float, float, float]]] = {}
+
+    def _get_vol(self, coin: str) -> MultiHorizonVolatilityMixer:
+        c = coin.upper()
+        if c not in self.vol_mixers:
+            self.vol_mixers[c] = MultiHorizonVolatilityMixer(c)
+        return self.vol_mixers[c]
+
+    def _get_basis(self, coin: str) -> BasisTracker:
+        c = coin.upper()
+        if c not in self.basis_trackers:
+            self.basis_trackers[c] = BasisTracker()
+        return self.basis_trackers[c]
+
+    def _get_pooler(self, series_ticker: str, microstructure_only: bool) -> FTRLLogOddsPooler:
+        if series_ticker not in self.poolers:
+            self.poolers[series_ticker] = FTRLLogOddsPooler(
+                series_ticker, microstructure_only=microstructure_only
+            )
+        return self.poolers[series_ticker]
+
+    def _get_posterior(self, series_ticker: str) -> ConfidencePosterior:
+        if series_ticker not in self.posteriors:
+            self.posteriors[series_ticker] = ConfidencePosterior(series_ticker)
+        return self.posteriors[series_ticker]
+
+    def on_proxy_tick(self, coin: str, price: float, ts: float) -> None:
+        c = coin.upper()
+        vol = self._get_vol(c)
+        prev_p = vol._last_price
+        vol.update(price, ts)
+        if prev_p and prev_p > 0 and price > 0:
+            sec_bucket = int(ts)
+            ret = math.log(price / prev_p)
+            self._coin_returns.setdefault(c, deque(maxlen=600)).append((sec_bucket, ret))
+
+    def estimate_coin_correlation_matrix(self, coins: list[str]) -> np.ndarray:
+        """Rolling empirical correlation matrix across coins (default 0.65 crypto prior when sparse)."""
+        m = len(coins)
+        corr = np.eye(m, dtype=float)
+        if m <= 1:
+            return corr
+
+        # Align by integer second buckets
+        maps = []
+        for c in coins:
+            dq = self._coin_returns.get(c.upper(), deque())
+            maps.append({sec: r for sec, r in dq})
+
+        for i in range(m):
+            for j in range(i + 1, m):
+                if coins[i] == coins[j]:
+                    corr[i, j] = corr[j, i] = 0.99
+                    continue
+                common = sorted(set(maps[i].keys()) & set(maps[j].keys()))
+                if len(common) >= 25:
+                    a = np.array([maps[i][t] for t in common], dtype=float)
+                    b = np.array([maps[j][t] for t in common], dtype=float)
+                    if np.std(a) > 1e-10 and np.std(b) > 1e-10:
+                        r = float(np.corrcoef(a, b)[0, 1])
+                        if math.isfinite(r):
+                            r_shrunk = 0.7 * r + 0.3 * 0.65
+                            corr[i, j] = corr[j, i] = max(-0.95, min(0.95, r_shrunk))
+                            continue
+                # Conservative crypto correlation prior so copula never assumes independence
+                corr[i, j] = corr[j, i] = 0.65
+        return corr
+
+    def decide(
+        self,
+        *,
+        now: datetime,
+        contexts: list[MarketSnapshotContext],
+        ledger: PaperLedger,
+        resting_orders: dict[str, RestingOrder],
+        seed: int | None = None,
+    ) -> BrainDecision:
+        """Exact decision function called identically in live trading and historical replay."""
+        diagnostics: dict[str, MarketModelDiagnostics] = {}
+        opt_markets: list[MarketInput] = []
+        coins_for_corr: list[str] = []
+        cancel_ids: list[str] = []
+
+        for ctx in contexts:
+            rem = (ctx.close_time - now).total_seconds()
+            if rem <= 1.0:
+                continue
+            ob = ctx.orderbook
+            p_mkt = ob.yes_mid
+            if p_mkt is None or not (0.001 <= p_mkt <= 0.999):
+                continue
+
+            micro_only = ctx.model_mode != "settlement_kernel" or ctx.coin is None or ctx.target_k is None or ctx.proxy_price is None
+
+            if not micro_only and ctx.coin and ctx.proxy_price and ctx.target_k:
+                vol = self._get_vol(ctx.coin)
+                basis = self._get_basis(ctx.coin)
+                sigma = vol.get_sigma(now.timestamp())
+                mu = vol.get_mu(perp_ret5=ctx.perp_ret5)
+                nu = vol.get_nu()
+                k_out = settlement_average_probability(
+                    spot_price=ctx.proxy_price,
+                    target_k=ctx.target_k,
+                    seconds_remaining=rem,
+                    sigma=sigma,
+                    mu=mu,
+                    basis_b=basis.bias_b,
+                    basis_var_tau2=basis.var_tau2,
+                    nu=nu,
+                    staleness_g=ctx.proxy_staleness_s,
+                    observed_avg_m=ctx.observed_60s_avg,
+                )
+                p_model = k_out.p_model
+            else:
+                sigma, mu, nu = 0.0, 0.0, 6.0
+                p_model = p_mkt
+
+            prev_sp = self._prev_spread.get(ctx.ticker)
+            feats = extract_market_features(
+                ob=ob,
+                recent_trades=ctx.recent_trades,
+                prev_spread=prev_sp,
+                coin=ctx.coin,
+                proxy_price=ctx.proxy_price,
+                perp_price=ctx.perp_price,
+                perp_ret5=ctx.perp_ret5,
+                perp_ret30=ctx.perp_ret30,
+                btc_ret5=ctx.btc_ret5,
+                btc_ret30=ctx.btc_ret30,
+            )
+            self._prev_spread[ctx.ticker] = feats.spread
+
+            pooler = self._get_pooler(ctx.series_ticker, microstructure_only=micro_only)
+            x_vec = pooler.build_vector(
+                p_model=p_model,
+                p_mkt=p_mkt,
+                seconds_remaining=rem,
+                imbalance=feats.imbalance,
+                flow30=feats.flow30,
+                flow120=feats.flow120,
+                perp_basis=feats.perp_basis,
+                perp_ret5=feats.perp_ret5,
+                btc_ret5=feats.btc_ret5,
+                btc_ret30=feats.btc_ret30,
+                spread_change=feats.spread_change,
+            )
+            p_star = pooler.predict(x_vec)
+
+            post = self._get_posterior(ctx.series_ticker)
+            n_eff = post.n_eff
+
+            # Sample up to 6 training snapshots per window for online FTRL update on settlement
+            buf = self._window_training_rows.setdefault(ctx.ticker, [])
+            if len(buf) < 6 and (not buf or abs(buf[-1][4] - rem) >= 120.0):
+                buf.append((x_vec, p_model, p_star, ctx.proxy_price or 0.0, rem))
+
+            diagnostics[ctx.ticker] = MarketModelDiagnostics(
+                ticker=ctx.ticker,
+                series_ticker=ctx.series_ticker,
+                seconds_remaining=rem,
+                proxy_price=ctx.proxy_price,
+                target_k=ctx.target_k,
+                sigma=sigma,
+                mu=mu,
+                nu=nu,
+                p_model=p_model,
+                p_mkt=p_mkt,
+                p_star=p_star,
+                n_eff=n_eff,
+                features=feats,
+                feature_vector=x_vec,
+            )
+
+            # Re-evaluate existing resting orders: cancel if stale or moved away from best quote
+            for oid, ro in resting_orders.items():
+                if ro.ticker != ctx.ticker or ro.cancel_effective_ts is not None:
+                    continue
+                if ro.action == "buy":
+                    best_bid = ob.yes_best_bid if ro.side == "yes" else ob.no_best_bid
+                    fair_side = p_star if ro.side == "yes" else (1.0 - p_star)
+                    # Cancel if resting bid is now above fair minus adverse selection, or >2c behind best bid
+                    if ro.price > fair_side - self.maker_model.adverse_selection_delta * 0.5:
+                        cancel_ids.append(oid)
+                    elif best_bid is not None and (best_bid - ro.price) >= 0.02:
+                        cancel_ids.append(oid)
+                else:
+                    best_ask = ob.yes_best_ask if ro.side == "yes" else ob.no_best_ask
+                    fair_side = p_star if ro.side == "yes" else (1.0 - p_star)
+                    if ro.price < fair_side + self.maker_model.adverse_selection_delta * 0.5:
+                        cancel_ids.append(oid)
+                    elif best_ask is not None and (ro.price - best_ask) >= 0.02:
+                        cancel_ids.append(oid)
+
+            # Prepare candidate maker quote prices (join or improve best bid without crossing)
+            yes_asks = ob.yes_asks
+            no_asks = ob.no_asks
+            yes_best_ask = yes_asks[0][0] if yes_asks else None
+            no_best_ask = no_asks[0][0] if no_asks else None
+            yes_best_bid = ob.yes_best_bid
+            no_best_bid = ob.no_best_bid
+
+            maker_yes_p = None
+            maker_yes_pi = 0.0
+            if yes_best_bid is not None and yes_best_ask is not None and (yes_best_ask - yes_best_bid) >= 0.01:
+                maker_yes_p = round(min(yes_best_bid + 0.005, yes_best_ask - 0.005), 4)
+                if maker_yes_p < yes_best_ask:
+                    maker_yes_pi = self.maker_model.predict_fill_prob(
+                        limit_price=maker_yes_p,
+                        best_ask=yes_best_ask,
+                        seconds_remaining=rem,
+                        imbalance=feats.imbalance,
+                        flow30=feats.flow30,
+                        side="yes",
+                        action="buy",
+                    )
+
+            maker_no_p = None
+            maker_no_pi = 0.0
+            if no_best_bid is not None and no_best_ask is not None and (no_best_ask - no_best_bid) >= 0.01:
+                maker_no_p = round(min(no_best_bid + 0.005, no_best_ask - 0.005), 4)
+                if maker_no_p < no_best_ask:
+                    maker_no_pi = self.maker_model.predict_fill_prob(
+                        limit_price=maker_no_p,
+                        best_ask=no_best_ask,
+                        seconds_remaining=rem,
+                        imbalance=feats.imbalance,
+                        flow30=feats.flow30,
+                        side="no",
+                        action="buy",
+                    )
+
+            held_yes = ledger.held_contracts(ctx.ticker, "yes")
+            held_no = ledger.held_contracts(ctx.ticker, "no")
+            maker_sell_yes_p = None
+            maker_sell_yes_pi = 0.0
+            if held_yes > 0.01 and yes_best_bid is not None and yes_best_ask is not None and (yes_best_ask - yes_best_bid) >= 0.01:
+                maker_sell_yes_p = round(max(yes_best_ask - 0.005, yes_best_bid + 0.005), 4)
+                maker_sell_yes_pi = self.maker_model.predict_fill_prob(
+                    limit_price=maker_sell_yes_p,
+                    best_ask=yes_best_bid,
+                    seconds_remaining=rem,
+                    imbalance=feats.imbalance,
+                    flow30=feats.flow30,
+                    side="yes",
+                    action="sell",
+                )
+
+            maker_sell_no_p = None
+            maker_sell_no_pi = 0.0
+            if held_no > 0.01 and no_best_bid is not None and no_best_ask is not None and (no_best_ask - no_best_bid) >= 0.01:
+                maker_sell_no_p = round(max(no_best_ask - 0.005, no_best_bid + 0.005), 4)
+                maker_sell_no_pi = self.maker_model.predict_fill_prob(
+                    limit_price=maker_sell_no_p,
+                    best_ask=no_best_bid,
+                    seconds_remaining=rem,
+                    imbalance=feats.imbalance,
+                    flow30=feats.flow30,
+                    side="no",
+                    action="sell",
+                )
+
+            opt_markets.append(
+                MarketInput(
+                    ticker=ctx.ticker,
+                    series_ticker=ctx.series_ticker,
+                    coin=ctx.coin or ctx.series_ticker,
+                    p_star=p_star,
+                    n_eff=n_eff,
+                    yes_ask=yes_best_ask,
+                    yes_ask_depth=yes_asks[0][1] if yes_asks else 0.0,
+                    no_ask=no_best_ask,
+                    no_ask_depth=no_asks[0][1] if no_asks else 0.0,
+                    yes_bid=yes_best_bid,
+                    yes_bid_depth=ob.yes_bids[0][1] if ob.yes_bids else 0.0,
+                    no_bid=no_best_bid,
+                    no_bid_depth=ob.no_bids[0][1] if ob.no_bids else 0.0,
+                    held_yes=held_yes,
+                    held_no=held_no,
+                    fee_type=ctx.fee_type,
+                    fee_multiplier=ctx.fee_multiplier,
+                    maker_multiplier=ctx.maker_multiplier,
+                    maker_yes_price=maker_yes_p,
+                    maker_yes_fill_prob=maker_yes_pi,
+                    maker_no_price=maker_no_p,
+                    maker_no_fill_prob=maker_no_pi,
+                    maker_sell_yes_price=maker_sell_yes_p,
+                    maker_sell_yes_fill_prob=maker_sell_yes_pi,
+                    maker_sell_no_price=maker_sell_no_p,
+                    maker_sell_no_fill_prob=maker_sell_no_pi,
+                    adverse_selection_delta=self.maker_model.adverse_selection_delta,
+                )
+            )
+            coins_for_corr.append(ctx.coin or ctx.series_ticker)
+
+        corr = self.estimate_coin_correlation_matrix(coins_for_corr)
+
+        # Build 2-leg combo candidates from top live markets using shared copula
+        combo_cands = []
+        if len(opt_markets) >= 2:
+            # Preview outcomes with same seed to price 2-leg combos consistently
+            _, preview_outcomes = (None, None)
+            from quarterline.brain.optimizer import draw_gaussian_copula_scenarios
+
+            _, preview_outcomes = draw_gaussian_copula_scenarios(
+                opt_markets, corr, num_scenarios=self.num_scenarios, seed=seed
+            )
+            tkr_idx = {m.ticker: i for i, m in enumerate(opt_markets)}
+            for m1, m2 in list(itertools.combinations(opt_markets[:4], 2))[:3]:
+                s1 = "yes" if m1.p_star >= 0.5 else "no"
+                s2 = "yes" if m2.p_star >= 0.5 else "no"
+                cc = self.combo_estimator.estimate_combo(
+                    [{"ticker": m1.ticker, "side": s1}, {"ticker": m2.ticker, "side": s2}],
+                    tkr_idx,
+                    preview_outcomes,
+                )
+                if cc is not None:
+                    combo_cands.append(cc)
+
+        opt_res = solve_joint_log_growth(
+            cash=ledger.available_cash,
+            markets=opt_markets,
+            corr_matrix=corr,
+            kappa=self.bandit.active_kappa,
+            num_scenarios=self.num_scenarios,
+            combo_candidates=combo_cands,
+            seed=seed,
+        )
+
+        return BrainDecision(
+            ts=now,
+            kappa=self.bandit.active_kappa,
+            model_version=self.governance.champion_version,
+            diagnostics=diagnostics,
+            optimizer_result=opt_res,
+            cancel_order_ids=cancel_ids,
+        )
+
+    def on_market_settled(
+        self,
+        *,
+        ticker: str,
+        series_ticker: str,
+        coin: str | None,
+        official_result: str,
+        official_value: float | None,
+        proxy_60s_avg: float | None,
+        target_k: float | None,
+        window_log_return: float,
+    ) -> dict[str, Any]:
+        """Online learning update after Kalshi publishes official settlement."""
+        outcome = 1 if official_result.lower() == "yes" else 0
+
+        # 1. Update proxy basis (b, tau^2)
+        basis_err = None
+        if coin and official_value and proxy_60s_avg:
+            basis_err = self._get_basis(coin).update(official_value, proxy_60s_avg)
+
+        # 2. Update FTRL pooling weights, Beta calibration posterior, and Vol mixer
+        rows = self._window_training_rows.pop(ticker, [])
+        if rows:
+            pooler = self._get_pooler(series_ticker, microstructure_only=(coin is None))
+            pooler.update_window([r[0] for r in rows], outcome)
+
+            post = self._get_posterior(series_ticker)
+            # Record mid-window representative prediction for calibration
+            rep_p_star = rows[len(rows) // 2][2]
+            post.record(rep_p_star, outcome)
+
+            if coin and target_k:
+                vol = self._get_vol(coin)
+                rep_p_model = rows[len(rows) // 2][1]
+                rep_spot = rows[len(rows) // 2][3]
+                rep_rem = rows[len(rows) // 2][4]
+                if rep_spot > 0:
+                    vol.online_update_from_settlement(
+                        p_model=rep_p_model,
+                        outcome=outcome,
+                        spot=rep_spot,
+                        target_k=target_k,
+                        r_seconds=rep_rem,
+                    )
+
+        # 3. Update Appetite Bandit shadows & choose next window's κ
+        if abs(window_log_return) > 1e-9:
+            self.bandit.update_all_shadows(window_log_return, self.bandit.active_kappa)
+        next_kappa = self.bandit.choose_kappa()
+
+        # 4. Record champion return & check Champion/Challenger promotions
+        self.governance.record_window_return(self.governance.champion_version, ticker, window_log_return)
+        promo = self.governance.evaluate_promotions()
+
+        return {"basis_error": basis_err, "next_kappa": next_kappa, "promotion": promo}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "vol_mixers": {k: v.to_dict() for k, v in self.vol_mixers.items()},
+            "basis_trackers": {k: v.to_dict() for k, v in self.basis_trackers.items()},
+            "poolers": {k: v.to_dict() for k, v in self.poolers.items()},
+            "posteriors": {k: v.to_dict() for k, v in self.posteriors.items()},
+            "maker_model": self.maker_model.to_dict(),
+            "combo_estimator": self.combo_estimator.to_dict(),
+            "bandit": self.bandit.to_dict(),
+            "governance": self.governance.to_dict(),
+        }
+
+    def load_state(self, d: dict[str, Any]) -> None:
+        self.vol_mixers = {k: MultiHorizonVolatilityMixer.from_dict(v) for k, v in d.get("vol_mixers", {}).items()}
+        self.basis_trackers = {k: BasisTracker.from_dict(v) for k, v in d.get("basis_trackers", {}).items()}
+        self.poolers = {k: FTRLLogOddsPooler.from_dict(v) for k, v in d.get("poolers", {}).items()}
+        self.posteriors = {k: ConfidencePosterior.from_dict(v) for k, v in d.get("posteriors", {}).items()}
+        if "maker_model" in d:
+            self.maker_model = MakerExecutionModel.from_dict(d["maker_model"])
+        if "combo_estimator" in d:
+            self.combo_estimator = ComboEstimator.from_dict(d["combo_estimator"])
+        if "bandit" in d:
+            self.bandit = AppetiteBandit.from_dict(d["bandit"])
+        if "governance" in d:
+            self.governance = ModelGovernance.from_dict(d["governance"])
