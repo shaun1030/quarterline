@@ -84,6 +84,12 @@ export default function App() {
   const [marketDetail, setMarketDetail] = useState<any>(null);
   const [activity, setActivity] = useState<any[]>([]);
   const [historyRows, setHistoryRows] = useState<any[]>([]);
+  const [historyStats, setHistoryStats] = useState<{ total_trades: number; taker_trades: number; maker_trades: number; combo_trades: number }>({
+    total_trades: 0,
+    taker_trades: 0,
+    maker_trades: 0,
+    combo_trades: 0,
+  });
   const [historyFilter, setHistoryFilter] = useState("");
   const [combosData, setCombosData] = useState<any>(null);
   const [perfData, setPerfData] = useState<any>(null);
@@ -182,8 +188,29 @@ export default function App() {
       const t = setInterval(loadM, 2000);
       return () => clearInterval(t);
     }
-    if (tab === "activity") apiFetch<any>("/api/activity").then((d) => setActivity(d.events || [])).catch(() => {});
-    if (tab === "history") apiFetch<any>("/api/history").then((d) => setHistoryRows(d.rows || [])).catch(() => {});
+    if (tab === "activity") {
+      const loadAct = () => apiFetch<any>("/api/activity").then((d) => setActivity(d.events || [])).catch(() => {});
+      loadAct();
+      const t = setInterval(loadAct, 2500);
+      return () => clearInterval(t);
+    }
+    if (tab === "history") {
+      const loadHist = () =>
+        apiFetch<any>("/api/history")
+          .then((d) => {
+            setHistoryRows(d.rows || []);
+            setHistoryStats({
+              total_trades: d.total_trades ?? (d.rows || []).length,
+              taker_trades: d.taker_trades ?? 0,
+              maker_trades: d.maker_trades ?? 0,
+              combo_trades: d.combo_trades ?? 0,
+            });
+          })
+          .catch(() => {});
+      loadHist();
+      const t = setInterval(loadHist, 2500);
+      return () => clearInterval(t);
+    }
     if (tab === "combos") apiFetch<any>("/api/combos").then(setCombosData).catch(() => {});
     if (tab === "performance") apiFetch<any>("/api/performance").then(setPerfData).catch(() => {});
     if (tab === "calibration") apiFetch<any>("/api/calibration").then(setCalData).catch(() => {});
@@ -697,7 +724,15 @@ export default function App() {
           {!selectedTicker && tab === "history" && (
             <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-sm font-bold">Trade & Settlement History</h2>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h2 className="text-sm font-bold">Trade & Settlement History</h2>
+                  <span className="text-xs font-bold tabular-nums px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500 border border-emerald-500/30">
+                    Total Trades: {historyStats.total_trades.toLocaleString()}
+                  </span>
+                  <span className="text-[11px] text-zinc-400 tabular-nums">
+                    ({historyStats.taker_trades.toLocaleString()} taker · {historyStats.maker_trades.toLocaleString()} maker{historyStats.combo_trades > 0 ? ` · ${historyStats.combo_trades.toLocaleString()} combo` : ""})
+                  </span>
+                </div>
                 <div className="flex items-center gap-2">
                   <input
                     value={historyFilter}

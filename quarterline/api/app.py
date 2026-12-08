@@ -557,9 +557,21 @@ async def get_activity(limit: int = Query(default=100, le=500)) -> dict[str, Any
 async def get_history(series: str | None = None) -> dict[str, Any]:
     async with session_scope() as session:
         q = select(PaperFill).order_by(desc(PaperFill.ts)).limit(500)
+        cnt_q = select(func.count(PaperFill.id))
+        taker_q = select(func.count(PaperFill.id)).where(PaperFill.execution_type == "taker")
+        maker_q = select(func.count(PaperFill.id)).where(PaperFill.execution_type == "maker")
+        combo_q = select(func.count(PaperFill.id)).where(PaperFill.execution_type == "combo")
         if series:
             q = q.where(PaperFill.series_ticker == series)
+            cnt_q = cnt_q.where(PaperFill.series_ticker == series)
+            taker_q = taker_q.where(PaperFill.series_ticker == series)
+            maker_q = maker_q.where(PaperFill.series_ticker == series)
+            combo_q = combo_q.where(PaperFill.series_ticker == series)
         fills = (await session.execute(q)).scalars().all()
+        total_trades = int((await session.execute(cnt_q)).scalar() or 0)
+        taker_trades = int((await session.execute(taker_q)).scalar() or 0)
+        maker_trades = int((await session.execute(maker_q)).scalar() or 0)
+        combo_trades = int((await session.execute(combo_q)).scalar() or 0)
         setts = {
             s.ticker: s
             for s in (await session.execute(select(SettlementRecord))).scalars().all()
@@ -586,7 +598,13 @@ async def get_history(series: str | None = None) -> dict[str, Any]:
                 "reason": f.reason,
             }
         )
-    return {"rows": rows}
+    return {
+        "total_trades": total_trades,
+        "taker_trades": taker_trades,
+        "maker_trades": maker_trades,
+        "combo_trades": combo_trades,
+        "rows": rows,
+    }
 
 
 @app.get("/api/history/export.csv", dependencies=[Depends(verify_auth)])
