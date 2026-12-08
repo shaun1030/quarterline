@@ -118,8 +118,9 @@ def draw_gaussian_copula_scenarios(
     p_draws = np.empty((num_scenarios, m), dtype=float)
     for i, mk in enumerate(markets):
         p_c = max(1e-4, min(1.0 - 1e-4, mk.p_star))
-        a = max(0.5, p_c * mk.n_eff)
-        b = max(0.5, (1.0 - p_c) * mk.n_eff)
+        # Preserve exact mean E[p] = p_c even in extreme tails (never clamp alpha/beta up to 0.5!)
+        a = max(1e-3, p_c * mk.n_eff)
+        b = max(1e-3, (1.0 - p_c) * mk.n_eff)
         p_draws[:, i] = rng.beta(a, b, size=num_scenarios)
 
     outcomes = (u <= p_draws).astype(float)

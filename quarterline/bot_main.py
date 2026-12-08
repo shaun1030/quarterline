@@ -321,6 +321,7 @@ class QuarterlineBot:
                     contexts=contexts,
                     ledger=self.ledger,
                     resting_orders=self.sim.resting_orders,
+                    pending_orders=self.sim.pending_orders,
                 )
 
                 for cid in decision.cancel_order_ids:

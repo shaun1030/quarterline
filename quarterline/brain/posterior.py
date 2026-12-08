@@ -69,7 +69,7 @@ class ConfidencePosterior:
     def beta_params(self, p_star: float) -> tuple[float, float]:
         p = max(1e-4, min(1.0 - 1e-4, float(p_star)))
         ne = self.n_eff
-        return max(0.5, p * ne), max(0.5, (1.0 - p) * ne)
+        return max(1e-3, p * ne), max(1e-3, (1.0 - p) * ne)
 
     def to_dict(self) -> dict[str, Any]:
         return {

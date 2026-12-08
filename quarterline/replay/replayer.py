@@ -140,6 +140,7 @@ async def run_replay(
         return math.log(curr / ref)
 
     step_idx = 0
+    last_decision_epoch: float | None = None
     for ts_epoch, _, kind, payload in events:
         now_dt, obj = payload
 
@@ -269,12 +270,18 @@ async def run_replay(
         if not contexts:
             continue
 
+        # Match live bot_main.py 0.5s decision cadence so a single poll wave doesn't re-run 14 times in 50ms
+        if last_decision_epoch is not None and (ts_epoch - last_decision_epoch) < 0.5:
+            continue
+        last_decision_epoch = ts_epoch
+
         step_idx += 1
         decision = brain.decide(
             now=now_dt,
             contexts=contexts,
             ledger=ledger,
             resting_orders=sim.resting_orders,
+            pending_orders=sim.pending_orders,
             seed=seed + step_idx,
         )
 

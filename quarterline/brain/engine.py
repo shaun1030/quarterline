@@ -177,6 +177,7 @@ class QuarterlineBrain:
         contexts: list[MarketSnapshotContext],
         ledger: PaperLedger,
         resting_orders: dict[str, RestingOrder],
+        pending_orders: list[PendingOrder] | None = None,
         seed: int | None = None,
     ) -> BrainDecision:
         """Exact decision function called identically in live trading and historical replay."""
@@ -184,6 +185,18 @@ class QuarterlineBrain:
         opt_markets: list[MarketInput] = []
         coins_for_corr: list[str] = []
         cancel_ids: list[str] = []
+        pending_list = pending_orders or []
+
+        # Account for cash already committed to in-flight pending buy orders (physics, not a limit)
+        in_flight_cash_committed = 0.0
+        pending_by_tkr: dict[str, list[PendingOrder]] = {}
+        for po in pending_list:
+            pending_by_tkr.setdefault(po.ticker, []).append(po)
+            if po.action == "buy":
+                est_p = po.limit_price if po.limit_price is not None else 0.55
+                in_flight_cash_committed += po.contracts * est_p * 1.02
+
+        effective_cash = max(0.0, ledger.available_cash - in_flight_cash_committed)
 
         for ctx in contexts:
             rem = (ctx.close_time - now).total_seconds()
@@ -333,11 +346,45 @@ class QuarterlineBrain:
                         action="buy",
                     )
 
-            held_yes = ledger.held_contracts(ctx.ticker, "yes")
-            held_no = ledger.held_contracts(ctx.ticker, "no")
+            # Include in-flight pending orders in effective held inventory so latency does not cause duplicate buys/sells
+            tkr_pending = pending_by_tkr.get(ctx.ticker, [])
+            in_flight_yes = sum(
+                po.contracts if po.action == "buy" else -po.contracts
+                for po in tkr_pending
+                if po.side == "yes"
+            )
+            in_flight_no = sum(
+                po.contracts if po.action == "buy" else -po.contracts
+                for po in tkr_pending
+                if po.side == "no"
+            )
+            held_yes = max(0.0, ledger.held_contracts(ctx.ticker, "yes") + in_flight_yes)
+            held_no = max(0.0, ledger.held_contracts(ctx.ticker, "no") + in_flight_no)
+
+            # Avoid stacking duplicate resting maker quotes on the same (ticker, side, action)
+            active_maker_keys = {
+                (ro.side, ro.action)
+                for ro in resting_orders.values()
+                if ro.ticker == ctx.ticker and ro.cancel_effective_ts is None
+            } | {
+                (po.side, po.action)
+                for po in tkr_pending
+                if po.order_type == "maker"
+            }
+            if ("yes", "buy") in active_maker_keys:
+                maker_yes_p, maker_yes_pi = None, 0.0
+            if ("no", "buy") in active_maker_keys:
+                maker_no_p, maker_no_pi = None, 0.0
+
             maker_sell_yes_p = None
             maker_sell_yes_pi = 0.0
-            if held_yes > 0.01 and yes_best_bid is not None and yes_best_ask is not None and (yes_best_ask - yes_best_bid) >= 0.01:
+            if (
+                held_yes > 0.01
+                and ("yes", "sell") not in active_maker_keys
+                and yes_best_bid is not None
+                and yes_best_ask is not None
+                and (yes_best_ask - yes_best_bid) >= 0.01
+            ):
                 maker_sell_yes_p = round(max(yes_best_ask - 0.005, yes_best_bid + 0.005), 4)
                 maker_sell_yes_pi = self.maker_model.predict_fill_prob(
                     limit_price=maker_sell_yes_p,
@@ -351,7 +398,13 @@ class QuarterlineBrain:
 
             maker_sell_no_p = None
             maker_sell_no_pi = 0.0
-            if held_no > 0.01 and no_best_bid is not None and no_best_ask is not None and (no_best_ask - no_best_bid) >= 0.01:
+            if (
+                held_no > 0.01
+                and ("no", "sell") not in active_maker_keys
+                and no_best_bid is not None
+                and no_best_ask is not None
+                and (no_best_ask - no_best_bid) >= 0.01
+            ):
                 maker_sell_no_p = round(max(no_best_ask - 0.005, no_best_bid + 0.005), 4)
                 maker_sell_no_pi = self.maker_model.predict_fill_prob(
                     limit_price=maker_sell_no_p,
@@ -421,7 +474,7 @@ class QuarterlineBrain:
                     combo_cands.append(cc)
 
         opt_res = solve_joint_log_growth(
-            cash=ledger.available_cash,
+            cash=effective_cash,
             markets=opt_markets,
             corr_matrix=corr,
             kappa=self.bandit.active_kappa,
