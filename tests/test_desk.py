@@ -159,3 +159,39 @@ def test_desk_serialization_roundtrip() -> None:
     s2 = restored.global_summary()
     assert s1["pods"]["settlement_physics"]["weight"] == s2["pods"]["settlement_physics"]["weight"]
     assert s1["pods"]["settlement_physics"]["windows"] == 1
+
+
+def test_early_cashout_not_throttled_by_low_kappa_or_zero_cash() -> None:
+    import numpy as np
+    from quarterline.brain.optimizer import MarketInput, solve_joint_log_growth
+
+    # Holding 100 YES contracts that rallied to 80c bid, while Senior Quant Desk sees a reversal to 62%
+    # Even with cash=0.0 (100% deployed) and cautious kappa=0.25, optimizer must cash out 100% immediately!
+    mk = MarketInput(
+        ticker="KXBTC15M-TEST",
+        series_ticker="KXBTC15M",
+        coin="BTC",
+        p_star=0.62,
+        n_eff=40.0,
+        yes_ask=0.82,
+        yes_ask_depth=500.0,
+        no_ask=0.20,
+        no_ask_depth=500.0,
+        yes_bid=0.80,
+        yes_bid_depth=500.0,
+        no_bid=0.18,
+        no_bid_depth=500.0,
+        held_yes=100.0,
+    )
+    res = solve_joint_log_growth(
+        cash=0.0,
+        markets=[mk],
+        corr_matrix=np.ones((1, 1)),
+        kappa=0.25,
+        num_scenarios=1000,
+        seed=42,
+    )
+    sells = [(a, q) for a, q in res.selected_actions if a.kind == "taker_sell_yes"]
+    assert len(sells) == 1
+    assert sells[0][1] >= 99.0  # Full cash-out, NOT throttled to 25 contracts by kappa=0.25!
+

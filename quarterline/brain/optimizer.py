@@ -62,6 +62,8 @@ class CandidateAction:
     max_qty: float    # physical bound only (visible depth or held contracts or cash/price)
     cash_per_unit: float  # cash consumed per contract (positive for buy, negative for sell)
     payoff_vec: np.ndarray  # net terminal wealth change per contract across J scenarios
+    fee_type: str = "quadratic"
+    fee_multiplier: float = 1.0
     estimated: bool = False
     legs: list[dict[str, str]] = field(default_factory=list)
 
@@ -153,7 +155,8 @@ def solve_joint_log_growth(
     precomputed_scenarios: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> OptimizerResult:
     """Maximize E[ln(W_after(x))] jointly over all candidate actions across all live markets."""
-    if cash <= 0.01 or not markets:
+    has_held = any((mk.held_yes > 1e-6 or mk.held_no > 1e-6) for mk in markets)
+    if not markets or (cash <= 0.01 and not has_held):
         return OptimizerResult([], 0.0, math.log(max(cash, 1e-6)), math.log(max(cash, 1e-6)), np.zeros((num_scenarios, len(markets))))
 
     if precomputed_scenarios is not None:
@@ -170,7 +173,7 @@ def solve_joint_log_growth(
         if mk.held_no > 0:
             w0 += mk.held_no * (1.0 - outcomes[:, i])
 
-    w0 = np.maximum(w0, 1e-6)
+    w0 = np.maximum(w0, 1e-4)
     base_obj = float(np.mean(np.log(w0)))
 
     # Build full candidate action set (physical bounds ONLY)
@@ -182,7 +185,7 @@ def solve_joint_log_growth(
         n_vec = 1.0 - y_vec
 
         # 1. Taker BUY YES
-        if mk.yes_ask is not None and 0.001 <= mk.yes_ask <= 0.999 and mk.yes_ask_depth > 0:
+        if cash > 0.01 and mk.yes_ask is not None and 0.001 <= mk.yes_ask <= 0.999 and mk.yes_ask_depth > 0:
             fee_u = _marginal_taker_fee_per_contract(mk.yes_ask, mk.fee_multiplier, mk.fee_type)
             cost_u = mk.yes_ask + fee_u
             if cost_u < 1.0:
@@ -199,11 +202,13 @@ def solve_joint_log_growth(
                         max_qty=max_q,
                         cash_per_unit=cost_u,
                         payoff_vec=y_vec - cost_u,
+                        fee_type=mk.fee_type,
+                        fee_multiplier=mk.fee_multiplier,
                     )
                 )
 
         # 2. Taker BUY NO
-        if mk.no_ask is not None and 0.001 <= mk.no_ask <= 0.999 and mk.no_ask_depth > 0:
+        if cash > 0.01 and mk.no_ask is not None and 0.001 <= mk.no_ask <= 0.999 and mk.no_ask_depth > 0:
             fee_u = _marginal_taker_fee_per_contract(mk.no_ask, mk.fee_multiplier, mk.fee_type)
             cost_u = mk.no_ask + fee_u
             if cost_u < 1.0:
@@ -220,10 +225,12 @@ def solve_joint_log_growth(
                         max_qty=max_q,
                         cash_per_unit=cost_u,
                         payoff_vec=n_vec - cost_u,
+                        fee_type=mk.fee_type,
+                        fee_multiplier=mk.fee_multiplier,
                     )
                 )
 
-        # 3. Taker SELL YES (early exit on held YES)
+        # 3. Taker SELL YES (immediate early cash-out on held YES — profit lock-in or reversal exit)
         if mk.held_yes > 1e-6 and mk.yes_bid is not None and mk.yes_bid > 0 and mk.yes_bid_depth > 0:
             fee_u = _marginal_taker_fee_per_contract(mk.yes_bid, mk.fee_multiplier, mk.fee_type)
             net_proceeds = mk.yes_bid - fee_u
@@ -240,10 +247,12 @@ def solve_joint_log_growth(
                     max_qty=max_q,
                     cash_per_unit=-net_proceeds,
                     payoff_vec=net_proceeds - y_vec,
+                    fee_type=mk.fee_type,
+                    fee_multiplier=mk.fee_multiplier,
                 )
             )
 
-        # 4. Taker SELL NO (early exit on held NO)
+        # 4. Taker SELL NO (immediate early cash-out on held NO — profit lock-in or reversal exit)
         if mk.held_no > 1e-6 and mk.no_bid is not None and mk.no_bid > 0 and mk.no_bid_depth > 0:
             fee_u = _marginal_taker_fee_per_contract(mk.no_bid, mk.fee_multiplier, mk.fee_type)
             net_proceeds = mk.no_bid - fee_u
@@ -260,6 +269,8 @@ def solve_joint_log_growth(
                     max_qty=max_q,
                     cash_per_unit=-net_proceeds,
                     payoff_vec=net_proceeds - n_vec,
+                    fee_type=mk.fee_type,
+                    fee_multiplier=mk.fee_multiplier,
                 )
             )
 
@@ -400,7 +411,7 @@ def solve_joint_log_growth(
 
     def neg_obj_and_grad(x: np.ndarray) -> tuple[float, np.ndarray]:
         w = w0 + P @ x
-        if np.any(w <= 1e-6):
+        if np.any(w <= 1e-7):
             # Smooth barrier preventing ruin in any scenario
             return 1e9, np.zeros_like(x)
         val = -float(np.mean(np.log(w)))
@@ -429,21 +440,29 @@ def solve_joint_log_growth(
     )
 
     x_opt = np.maximum(0.0, res.x) if res.success or (-res.fun > base_obj) else x0
-    # Apply Appetite Bandit multiplier κ and re-project onto physical constraints
-    x_scaled = x_opt * float(max(0.05, kappa))
+    # Apply Appetite Bandit multiplier κ ONLY to risk-adding buys; never throttle early cash-outs (sells)!
+    k_mult = float(max(0.05, kappa))
+    x_scaled = np.empty_like(x_opt)
     for i, a in enumerate(active_actions):
-        x_scaled[i] = min(x_scaled[i], a.max_qty)
+        q_i = x_opt[i] if a.action == "sell" else (x_opt[i] * k_mult)
+        x_scaled[i] = min(q_i, a.max_qty)
     total_buy_cash = float(np.dot(cash_costs, x_scaled))
     if total_buy_cash > cash * 0.999 and total_buy_cash > 0:
-        x_scaled *= (cash * 0.999) / total_buy_cash
+        buy_scale = (cash * 0.999) / total_buy_cash
+        for i, a in enumerate(active_actions):
+            if a.action == "buy":
+                x_scaled[i] *= buy_scale
 
     w_after = w0 + P @ x_scaled
     if np.any(w_after <= 1e-6):
-        # Backtrack scaling if kappa > 1 pushed into a ruin scenario
+        # Backtrack scaling on buys if kappa > 1 pushed into a ruin scenario
         scale = 0.5
-        while scale > 0.05 and np.any(w0 + P @ (x_scaled * scale) <= 1e-6):
+        while scale > 0.05:
+            cand_x = np.array([x_scaled[i] if a.action == "sell" else x_scaled[i] * scale for i, a in enumerate(active_actions)])
+            if not np.any(w0 + P @ cand_x <= 1e-6):
+                x_scaled = cand_x
+                break
             scale *= 0.5
-        x_scaled *= scale
         w_after = w0 + P @ x_scaled
 
     # Filter out any dust/taker action whose exact rounded Kalshi fee destroys its marginal log-growth gain
@@ -454,8 +473,8 @@ def solve_joint_log_growth(
         if q_round < 0.01:
             continue
         if a.order_type == "taker":
-            exact_fee = calculate_fee(q_round, a.price, is_maker=False)
-            smooth_fee = q_round * _marginal_taker_fee_per_contract(a.price, 1.0, "quadratic")
+            exact_fee = calculate_fee(q_round, a.price, fee_type=a.fee_type, fee_multiplier=a.fee_multiplier, is_maker=False)
+            smooth_fee = q_round * _marginal_taker_fee_per_contract(a.price, a.fee_multiplier, a.fee_type)
             extra_rounding_fee = max(0.0, exact_fee - smooth_fee)
             w_with = w0 + P[:, idx] * q_round - extra_rounding_fee
             if np.any(w_with <= 1e-6) or float(np.mean(np.log(w_with))) <= base_obj:
