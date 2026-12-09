@@ -293,3 +293,53 @@ def test_in_flight_taker_guard_and_latency_slippage_stop_noise_churn() -> None:
     assert all(a.order_type != "taker" for a, _ in res_pending.selected_actions)
 
 
+def test_reconcile_resting_orders_and_marketable_limit_protection() -> None:
+    from datetime import datetime, timedelta, timezone
+    from quarterline.data.kalshi_client import ParsedOrderbook
+    from quarterline.sim.ledger import PaperLedger
+    from quarterline.sim.simulator import PaperExchangeSimulator
+
+    t0 = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
+    ledger = PaperLedger(500.0)
+    sim = PaperExchangeSimulator(ledger=ledger, latency_seconds=1.5)
+
+    # 1. Place a resting maker order on a market that later closes while bot restarts
+    sim.submit_order(
+        decision_ts=t0,
+        ticker="KXOLD-00",
+        series_ticker="KXBTC15M",
+        side="yes",
+        action="buy",
+        order_type="maker",
+        contracts=200.0,
+        limit_price=0.41,
+    )
+    sim.on_orderbook_snapshot(ParsedOrderbook(ticker="KXOLD-00", ts=t0 + timedelta(seconds=2), yes_bids=[(0.40, 100.0)], no_bids=[(0.55, 100.0)]))
+    assert ledger.reserved_cash > 80.0
+
+    # After restart, KXOLD-00 is no longer in active_tickers -> reconcile must unlock 100% of reserved cash!
+    released = sim.reconcile_resting_orders(active_tickers={"KXNEW-15"})
+    assert released == 1
+    assert ledger.reserved_cash == 0.0
+    assert ledger.available_cash == 500.0
+
+    # 2. Marketable limit protection prevents +50c slippage fills (e.g. dec=0.30 -> book jumps to 0.99)
+    sim.submit_order(
+        decision_ts=t0,
+        ticker="KXNEW-15",
+        series_ticker="KXBTC15M",
+        side="yes",
+        action="buy",
+        order_type="taker",
+        contracts=10.0,
+        limit_price=0.31,
+    )
+    # Book jumps to 0.99 ask (no_bid=0.01) during latency -> must NOT fill at 0.99!
+    fills = sim.on_orderbook_snapshot(
+        ParsedOrderbook(ticker="KXNEW-15", ts=t0 + timedelta(seconds=2), yes_bids=[(0.98, 100.0)], no_bids=[(0.01, 100.0)])
+    )
+    assert fills == []
+    assert ledger.cash == 500.0
+
+
+

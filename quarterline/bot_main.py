@@ -67,6 +67,7 @@ class QuarterlineBot:
         self._last_state_save_ts: float = 0.0
         self._last_decision_ts: float = 0.0
         self._last_gc_ts: float = 0.0
+        self._last_reconcile_ts: float = 0.0
 
     async def load_persisted_state(self) -> None:
         """Reload ledger, open positions, resting orders, and brain parameters on boot."""
@@ -90,6 +91,41 @@ class QuarterlineBot:
                     self.brain.governance.champion_version,
                     self.brain.bandit.active_kappa,
                 )
+
+    async def reconcile_state(self) -> None:
+        """Heal orphaned/zombie positions from restarts and reconcile reserved_cash against live resting orders."""
+        now = datetime.now(timezone.utc)
+        active_tickers = set(self.recorder.active_markets.keys())
+
+        # 1. Cancel resting orders on already-closed markets & recompute exact reserved_cash
+        released = self.sim.reconcile_resting_orders(active_tickers)
+        expired_pending = self.sim.expire_stale_pending_orders(now, max_age_s=20.0)
+        if released or expired_pending:
+            logger.info(
+                "Reconciled orders: released=%d stale resting, expired=%d pending, available_cash=$%.2f",
+                released,
+                expired_pending,
+                self.ledger.available_cash,
+            )
+
+        # 2. Queue ANY open ledger position whose market is no longer active into _pending_settlement
+        #    so poll_settlements() immediately settles zombie markets from prior restarts and unlocks cash!
+        orphan_tickers = {
+            tkr
+            for (tkr, _), pos in self.ledger.positions.items()
+            if pos.contracts > 1e-6
+            and tkr not in active_tickers
+            and tkr not in self.recorder._pending_settlement
+        }
+        for tkr in orphan_tickers:
+            try:
+                raw = await self.kalshi.get_market(tkr)
+                parsed = self.kalshi.parse_market_fields(raw)
+                self.recorder._pending_settlement[tkr] = parsed
+            except Exception as exc:
+                logger.warning("Failed to fetch orphan position market %s for settlement: %s", tkr, exc)
+        if orphan_tickers:
+            logger.info("Queued %d orphaned/zombie positions for immediate settlement sweep", len(orphan_tickers))
 
     async def save_persisted_state(self) -> None:
         now = datetime.now(timezone.utc)
@@ -241,6 +277,11 @@ class QuarterlineBot:
 
         await self._persist_fills(all_fills)
 
+        # 5b. Periodically reconcile zombie positions & leaked reserved_cash (every 60s)
+        if (now_mono - self._last_reconcile_ts) >= 60.0:
+            self._last_reconcile_ts = now_mono
+            await self.reconcile_state()
+
         # 6. Poll & process official settlements
         settled_markets = await self.recorder.poll_settlements()
         settled_results_map: dict[str, str] = {}
@@ -317,6 +358,10 @@ class QuarterlineBot:
             for tkr, m in list(self.recorder.active_markets.items()):
                 ob = self.recorder.latest_books.get(tkr)
                 if ob is None:
+                    continue
+                # Strict orderbook freshness gate: never trade a stale cached book against <100ms WebSocket spot
+                ob_age_s = (now - ob.ts).total_seconds()
+                if ob_age_s > 6.0:
                     continue
                 ds = self.recorder.series.get(m["series_ticker"])
                 coin = ds.underlying if ds else None
@@ -483,6 +528,17 @@ class QuarterlineBot:
                                     await self._persist_fills([c_fill])
                             else:
                                 ds = self.recorder.series.get(cand.series_ticker)
+                                if cand.order_type == "maker":
+                                    lim_p = cand.price
+                                else:
+                                    # Marketable limit protection: never submit unprotected market orders!
+                                    # Caps adverse slippage during 1.5s latency and refuses fills worse than fair value.
+                                    fair_side = p_s if cand.side == "yes" else (1.0 - p_s)
+                                    fee_est = (ds.fee_multiplier if ds else 1.0) * 0.07 * cand.price * (1.0 - cand.price)
+                                    if cand.action == "buy":
+                                        lim_p = round(min(0.999, cand.price + 0.01, max(cand.price, fair_side - fee_est)), 4)
+                                    else:
+                                        lim_p = round(max(0.001, cand.price - 0.02), 4)
                                 oid = self.sim.submit_order(
                                     decision_ts=now,
                                     ticker=cand.ticker,
@@ -491,7 +547,7 @@ class QuarterlineBot:
                                     action=cand.action,
                                     order_type=cand.order_type,
                                     contracts=qty,
-                                    limit_price=cand.price if cand.order_type == "maker" else None,
+                                    limit_price=lim_p,
                                     fee_type=ds.fee_type if ds else "quadratic",
                                     fee_multiplier=ds.fee_multiplier if ds else 1.0,
                                     maker_multiplier=ds.maker_multiplier if ds else 0.0,
@@ -561,8 +617,21 @@ class QuarterlineBot:
         await self.kalshi.start()
         await self.proxy_feed.start()
         await self.perp_feed.start()
+        # Immediately discover active markets and settle any zombie positions left over from prior restarts
+        try:
+            await self.recorder.refresh_universe(force=True)
+            await self.reconcile_state()
+        except Exception as exc:
+            logger.warning("Initial startup reconciliation warning: %s", exc)
         self._running = True
-        logger.info("QUARTERLINE Paper Bot started (bankroll=$%.2f, latency=%.1fs)", self.ledger.cash, self.sim.latency_seconds)
+        logger.info(
+            "QUARTERLINE Paper Bot started (cash=$%.2f, available=$%.2f, reserved=$%.2f, open_pos=%d, latency=%.1fs)",
+            self.ledger.cash,
+            self.ledger.available_cash,
+            self.ledger.reserved_cash,
+            len(self.ledger.positions),
+            self.sim.latency_seconds,
+        )
 
         try:
             while self._running:

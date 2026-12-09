@@ -278,6 +278,28 @@ class PaperExchangeSimulator:
         self.pending_orders = [p for p in self.pending_orders if p.ticker != ticker]
         return cancelled
 
+    def expire_stale_pending_orders(self, now: datetime, max_age_s: float = 20.0) -> int:
+        """Drop pending orders stuck past effective_ts + max_age_s so they never freeze cash or block tickers."""
+        before = len(self.pending_orders)
+        self.pending_orders = [
+            po for po in self.pending_orders
+            if (now - po.effective_ts).total_seconds() <= max_age_s
+        ]
+        return before - len(self.pending_orders)
+
+    def reconcile_resting_orders(self, active_tickers: set[str]) -> int:
+        """Cancel resting orders for closed/inactive markets and recompute exact ledger.reserved_cash."""
+        cancelled = 0
+        for oid, ro in list(self.resting_orders.items()):
+            if ro.ticker not in active_tickers:
+                self._release_resting_order(oid)
+                cancelled += 1
+        # Recompute exact reserved_cash from live resting orders so cash can never leak across restarts
+        self.ledger.reserved_cash = round(
+            sum(max(0.0, ro.reserved_cash) for ro in self.resting_orders.values()), 6
+        )
+        return cancelled
+
     def _release_resting_order(self, order_id: str) -> None:
         ro = self.resting_orders.pop(order_id, None)
         if ro is not None and ro.reserved_cash > 0:

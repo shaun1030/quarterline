@@ -306,6 +306,17 @@ async def run_replay(
                     all_fills.append(res_c[1])
             else:
                 c_ctx = ctx_by_tkr.get(cand.ticker)
+                diag = decision.diagnostics.get(cand.ticker)
+                p_s = diag.p_star if diag else 0.5
+                if cand.order_type == "maker":
+                    lim_p = cand.price
+                else:
+                    fair_side = p_s if cand.side == "yes" else (1.0 - p_s)
+                    fee_est = (c_ctx.fee_multiplier if c_ctx else 1.0) * 0.07 * cand.price * (1.0 - cand.price)
+                    if cand.action == "buy":
+                        lim_p = round(min(0.999, cand.price + 0.01, max(cand.price, fair_side - fee_est)), 4)
+                    else:
+                        lim_p = round(max(0.001, cand.price - 0.02), 4)
                 sim.submit_order(
                     decision_ts=now_dt,
                     ticker=cand.ticker,
@@ -314,7 +325,7 @@ async def run_replay(
                     action=cand.action,
                     order_type=cand.order_type,
                     contracts=qty,
-                    limit_price=cand.price if cand.order_type == "maker" else None,
+                    limit_price=lim_p,
                     fee_type=c_ctx.fee_type if c_ctx else "quadratic",
                     fee_multiplier=c_ctx.fee_multiplier if c_ctx else 1.0,
                     maker_multiplier=c_ctx.maker_multiplier if c_ctx else 0.0,
