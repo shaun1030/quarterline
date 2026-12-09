@@ -195,3 +195,101 @@ def test_early_cashout_not_throttled_by_low_kappa_or_zero_cash() -> None:
     assert len(sells) == 1
     assert sells[0][1] >= 99.0  # Full cash-out, NOT throttled to 25 contracts by kappa=0.25!
 
+
+def test_physical_netting_prevents_synthetic_boxing() -> None:
+    import numpy as np
+    from quarterline.brain.optimizer import MarketInput, solve_joint_log_growth
+
+    # Holding 50 NO contracts when true prob flips sharply bullish (p_star = 0.70 vs yes_ask = 0.50 / no_bid = 0.50)
+    # Optimizer MUST close held NO via taker_sell_no and NEVER simultaneously fire taker_buy_yes (synthetic box).
+    mk = MarketInput(
+        ticker="KXBTC15M-BOX",
+        series_ticker="KXBTC15M",
+        coin="BTC",
+        p_star=0.70,
+        n_eff=50.0,
+        yes_ask=0.50,
+        yes_ask_depth=500.0,
+        no_ask=0.52,
+        no_ask_depth=500.0,
+        yes_bid=0.48,
+        yes_bid_depth=500.0,
+        no_bid=0.50,
+        no_bid_depth=500.0,
+        held_no=50.0,
+        sellable_no=50.0,
+    )
+    res = solve_joint_log_growth(
+        cash=400.0,
+        markets=[mk],
+        corr_matrix=np.ones((1, 1)),
+        kappa=1.0,
+        num_scenarios=1000,
+        seed=42,
+    )
+    kinds = {a.kind for a, _ in res.selected_actions}
+    assert "taker_sell_no" in kinds
+    assert "taker_buy_yes" not in kinds
+    assert "maker_buy_yes" not in kinds
+
+
+def test_in_flight_taker_guard_and_latency_slippage_stop_noise_churn() -> None:
+    import numpy as np
+    from quarterline.brain.optimizer import MarketInput, solve_joint_log_growth
+
+    # 1. Tiny 0.5c noise flicker at 50/50 must NOT cross the spread as a taker
+    noise_mk = MarketInput(
+        ticker="KXBTC15M-NOISE",
+        series_ticker="KXBTC15M",
+        coin="BTC",
+        p_star=0.525,
+        n_eff=50.0,
+        yes_ask=0.50,
+        yes_ask_depth=500.0,
+        no_ask=0.52,
+        no_ask_depth=500.0,
+        yes_bid=0.48,
+        yes_bid_depth=500.0,
+        no_bid=0.50,
+        no_bid_depth=500.0,
+    )
+    res_noise = solve_joint_log_growth(
+        cash=500.0,
+        markets=[noise_mk],
+        corr_matrix=np.ones((1, 1)),
+        kappa=1.0,
+        num_scenarios=1000,
+        seed=42,
+    )
+    assert all(a.order_type != "taker" for a, _ in res_noise.selected_actions)
+
+    # 2. In-flight taker order prevents firing overlapping/reversing taker orders before confirmation
+    pending_mk = MarketInput(
+        ticker="KXBTC15M-PENDING",
+        series_ticker="KXBTC15M",
+        coin="BTC",
+        p_star=0.75,
+        n_eff=50.0,
+        yes_ask=0.50,
+        yes_ask_depth=500.0,
+        no_ask=0.52,
+        no_ask_depth=500.0,
+        yes_bid=0.48,
+        yes_bid_depth=500.0,
+        no_bid=0.50,
+        no_bid_depth=500.0,
+        held_no=50.0,
+        sellable_no=0.0,  # unconfirmed in-flight buy
+        has_pending_taker=True,
+    )
+    res_pending = solve_joint_log_growth(
+        cash=400.0,
+        markets=[pending_mk],
+        corr_matrix=np.ones((1, 1)),
+        kappa=1.0,
+        num_scenarios=1000,
+        seed=42,
+    )
+    assert all(a.order_type != "taker" for a, _ in res_pending.selected_actions)
+
+

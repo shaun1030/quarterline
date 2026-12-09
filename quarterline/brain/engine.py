@@ -350,8 +350,11 @@ class QuarterlineBrain:
 
             maker_yes_p = None
             maker_yes_pi = 0.0
-            if yes_best_bid is not None and yes_best_ask is not None and (yes_best_ask - yes_best_bid) >= 0.01:
-                maker_yes_p = round(min(yes_best_bid + 0.005, yes_best_ask - 0.005), 4)
+            if yes_best_bid is not None and yes_best_ask is not None and yes_best_ask > yes_best_bid:
+                if (yes_best_ask - yes_best_bid) >= 0.01:
+                    maker_yes_p = round(min(yes_best_bid + 0.005, yes_best_ask - 0.005), 4)
+                else:
+                    maker_yes_p = round(yes_best_bid, 4)
                 if maker_yes_p < yes_best_ask:
                     maker_yes_pi = self.maker_model.predict_fill_prob(
                         limit_price=maker_yes_p,
@@ -365,8 +368,11 @@ class QuarterlineBrain:
 
             maker_no_p = None
             maker_no_pi = 0.0
-            if no_best_bid is not None and no_best_ask is not None and (no_best_ask - no_best_bid) >= 0.01:
-                maker_no_p = round(min(no_best_bid + 0.005, no_best_ask - 0.005), 4)
+            if no_best_bid is not None and no_best_ask is not None and no_best_ask > no_best_bid:
+                if (no_best_ask - no_best_bid) >= 0.01:
+                    maker_no_p = round(min(no_best_bid + 0.005, no_best_ask - 0.005), 4)
+                else:
+                    maker_no_p = round(no_best_bid, 4)
                 if maker_no_p < no_best_ask:
                     maker_no_pi = self.maker_model.predict_fill_prob(
                         limit_price=maker_no_p,
@@ -378,7 +384,10 @@ class QuarterlineBrain:
                         action="buy",
                     )
 
-            # Include in-flight pending orders in effective held inventory so latency does not cause duplicate buys/sells
+            # Track confirmed vs in-flight inventory:
+            # - held_yes/held_no include pending buys so copula risk accounts for in-flight exposure
+            # - sellable_yes/sellable_no include ONLY confirmed ledger inventory minus pending sells
+            # - has_pending_taker prevents firing overlapping/reversing taker orders before an in-flight taker confirms
             tkr_pending = pending_by_tkr.get(ctx.ticker, [])
             in_flight_yes = sum(
                 po.contracts if po.action == "buy" else -po.contracts
@@ -390,8 +399,15 @@ class QuarterlineBrain:
                 for po in tkr_pending
                 if po.side == "no"
             )
-            held_yes = max(0.0, ledger.held_contracts(ctx.ticker, "yes") + in_flight_yes)
-            held_no = max(0.0, ledger.held_contracts(ctx.ticker, "no") + in_flight_no)
+            confirmed_yes = ledger.held_contracts(ctx.ticker, "yes")
+            confirmed_no = ledger.held_contracts(ctx.ticker, "no")
+            pending_sell_yes = sum(po.contracts for po in tkr_pending if po.side == "yes" and po.action == "sell")
+            pending_sell_no = sum(po.contracts for po in tkr_pending if po.side == "no" and po.action == "sell")
+            held_yes = max(0.0, confirmed_yes + in_flight_yes)
+            held_no = max(0.0, confirmed_no + in_flight_no)
+            sellable_yes = max(0.0, confirmed_yes - pending_sell_yes)
+            sellable_no = max(0.0, confirmed_no - pending_sell_no)
+            has_pending_taker = any(po.order_type == "taker" for po in tkr_pending)
 
             # Avoid stacking duplicate resting maker quotes on the same (ticker, side, action)
             active_maker_keys = {
@@ -411,13 +427,16 @@ class QuarterlineBrain:
             maker_sell_yes_p = None
             maker_sell_yes_pi = 0.0
             if (
-                held_yes > 0.01
+                sellable_yes > 0.01
                 and ("yes", "sell") not in active_maker_keys
                 and yes_best_bid is not None
                 and yes_best_ask is not None
-                and (yes_best_ask - yes_best_bid) >= 0.01
+                and yes_best_ask > yes_best_bid
             ):
-                maker_sell_yes_p = round(max(yes_best_ask - 0.005, yes_best_bid + 0.005), 4)
+                if (yes_best_ask - yes_best_bid) >= 0.01:
+                    maker_sell_yes_p = round(max(yes_best_ask - 0.005, yes_best_bid + 0.005), 4)
+                else:
+                    maker_sell_yes_p = round(yes_best_ask, 4)
                 maker_sell_yes_pi = self.maker_model.predict_fill_prob(
                     limit_price=maker_sell_yes_p,
                     best_ask=yes_best_bid,
@@ -431,13 +450,16 @@ class QuarterlineBrain:
             maker_sell_no_p = None
             maker_sell_no_pi = 0.0
             if (
-                held_no > 0.01
+                sellable_no > 0.01
                 and ("no", "sell") not in active_maker_keys
                 and no_best_bid is not None
                 and no_best_ask is not None
-                and (no_best_ask - no_best_bid) >= 0.01
+                and no_best_ask > no_best_bid
             ):
-                maker_sell_no_p = round(max(no_best_ask - 0.005, no_best_bid + 0.005), 4)
+                if (no_best_ask - no_best_bid) >= 0.01:
+                    maker_sell_no_p = round(max(no_best_ask - 0.005, no_best_bid + 0.005), 4)
+                else:
+                    maker_sell_no_p = round(no_best_ask, 4)
                 maker_sell_no_pi = self.maker_model.predict_fill_prob(
                     limit_price=maker_sell_no_p,
                     best_ask=no_best_bid,
@@ -465,6 +487,9 @@ class QuarterlineBrain:
                     no_bid_depth=ob.no_bids[0][1] if ob.no_bids else 0.0,
                     held_yes=held_yes,
                     held_no=held_no,
+                    sellable_yes=sellable_yes,
+                    sellable_no=sellable_no,
+                    has_pending_taker=has_pending_taker,
                     fee_type=ctx.fee_type,
                     fee_multiplier=ctx.fee_multiplier,
                     maker_multiplier=ctx.maker_multiplier,
