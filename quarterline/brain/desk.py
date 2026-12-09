@@ -56,14 +56,14 @@ POD_METADATA: dict[str, dict[str, str]] = {
     },
 }
 
-# Market-respecting cold-start prior weights (sum = 1.0): start anchored to Kalshi market makers
-# and dynamically shift capital via Hedge to whichever specialist pods beat p_mkt on settled windows.
+# Balanced alpha-first cold-start prior weights (sum = 1.0): 80% across the 4 alpha pods and 20% market anchor,
+# dynamically reallocated via online Hedge to whichever specialist pods beat p_mkt on settled windows.
 DEFAULT_POD_PRIOR_WEIGHTS: dict[str, float] = {
-    "settlement_physics": 0.18,
-    "lead_lag_perp": 0.10,
-    "microstructure_flow": 0.10,
-    "tail_reversion": 0.07,
-    "liquidity_maker": 0.55,
+    "settlement_physics": 0.38,
+    "lead_lag_perp": 0.18,
+    "microstructure_flow": 0.14,
+    "tail_reversion": 0.10,
+    "liquidity_maker": 0.20,
 }
 
 
@@ -232,9 +232,12 @@ class SeriesQuantDesk:
             eta=float(d.get("eta", 0.35)),
             min_weight=float(d.get("min_weight", 0.03)),
         )
-        for pid, sc_d in d.get("scorecards", {}).items():
-            if pid in obj.scorecards:
-                obj.scorecards[pid] = PodScorecard.from_dict(sc_d)
+        raw_scs = d.get("scorecards", {})
+        any_trained = any(int(sc_d.get("windows", 0)) > 0 for sc_d in raw_scs.values())
+        if any_trained:
+            for pid, sc_d in raw_scs.items():
+                if pid in obj.scorecards:
+                    obj.scorecards[pid] = PodScorecard.from_dict(sc_d)
         return obj
 
 
@@ -286,9 +289,9 @@ class SeniorQuantDesk:
         # --- Pod 1: Settlement Physics ---
         fresh_proxy = (not microstructure_only) and (proxy_price is not None) and (proxy_staleness_s <= 12.0)
         if fresh_proxy:
-            time_authority = 0.25 + 0.75 * max(0.0, min(1.0, (900.0 - seconds_remaining) / 840.0))
-            stale_pen = max(0.25, 1.0 - proxy_staleness_s / 15.0)
-            conf1 = time_authority * stale_pen
+            # Full authority when live WS spot feed is fresh (<5s); decays smoothly only if feed lags
+            stale_pen = 1.0 if proxy_staleness_s <= 5.0 else max(0.35, 1.0 - (proxy_staleness_s - 5.0) / 10.0)
+            conf1 = stale_pen
             p1 = _clamp_prob(sigmoid(lk + conf1 * (lm - lk)))
             pods["settlement_physics"] = PodEstimate(
                 pod_id="settlement_physics",
@@ -310,20 +313,20 @@ class SeniorQuantDesk:
         has_perp = abs(perp_basis) > 1e-8 or abs(perp_ret5) > 1e-8 or abs(perp_ret30) > 1e-8
         has_btc_spill = (coin is not None and coin.upper() != "BTC") and (abs(btc_ret5) > 1e-8 or abs(btc_ret30) > 1e-8)
         if has_perp or has_btc_spill:
-            horizon_scale = min(1.8, max(0.5, math.sqrt(150.0 / max(30.0, seconds_remaining))))
+            horizon_scale = min(2.0, max(0.6, math.sqrt(180.0 / max(25.0, seconds_remaining))))
             raw_signal = (
-                25.0 * perp_basis
-                + 40.0 * perp_ret5
-                + 12.0 * perp_ret30
-                + (22.0 * btc_ret5 + 8.0 * btc_ret30 if has_btc_spill else 0.0)
+                35.0 * perp_basis
+                + 55.0 * perp_ret5
+                + 18.0 * perp_ret30
+                + (30.0 * btc_ret5 + 10.0 * btc_ret30 if has_btc_spill else 0.0)
             )
-            delta_logit2 = max(-0.55, min(0.55, raw_signal * horizon_scale * tail_info_scale))
+            delta_logit2 = max(-0.70, min(0.70, raw_signal * horizon_scale * tail_info_scale))
             p2 = _clamp_prob(sigmoid(lk + delta_logit2))
             pods["lead_lag_perp"] = PodEstimate(
                 pod_id="lead_lag_perp",
                 p_est=p2,
                 active=True,
-                confidence=min(1.0, 0.4 + 0.6 * abs(delta_logit2)),
+                confidence=min(1.0, 0.45 + 0.55 * abs(delta_logit2)),
                 rationale=f"Perp Δlogit={delta_logit2:+.2f} (ret5={perp_ret5*1e4:+.1f}bp, basis={perp_basis*1e4:+.1f}bp)",
             )
         else:
@@ -337,15 +340,15 @@ class SeniorQuantDesk:
 
         # --- Pod 3: Microstructure Flow ---
         # Variance-scaled by tail_info_scale so 1c/99c book flicker does not churn taker fees
-        spread_damp = max(0.30, min(1.1, 1.0 - 4.0 * max(0.0, spread_change)))
-        raw_flow = 0.09 * imbalance + 0.11 * flow30 + 0.05 * flow120
-        delta_logit3 = max(-0.35, min(0.35, raw_flow * spread_damp * tail_info_scale))
+        spread_damp = max(0.35, min(1.15, 1.0 - 4.0 * max(0.0, spread_change)))
+        raw_flow = 0.16 * imbalance + 0.20 * flow30 + 0.08 * flow120
+        delta_logit3 = max(-0.50, min(0.50, raw_flow * spread_damp * tail_info_scale))
         p3 = _clamp_prob(sigmoid(lk + delta_logit3))
         pods["microstructure_flow"] = PodEstimate(
             pod_id="microstructure_flow",
             p_est=p3,
             active=True,
-            confidence=min(1.0, 0.35 + 0.65 * abs(raw_flow)),
+            confidence=min(1.0, 0.4 + 0.6 * abs(raw_flow)),
             rationale=f"Flow Δlogit={delta_logit3:+.2f} (imb={imbalance:+.2f}, f30={flow30:+.2f})",
         )
 
@@ -355,9 +358,9 @@ class SeniorQuantDesk:
             damp = max(0.80, 1.0 - 0.02 * min(jump_ratio, 10.0))
             p4 = _clamp_prob(sigmoid(lk * damp))
             rat4 = f"Jump regime (J={jump_ratio:.1f}): fat-tail shrinkage x{damp:.2f}"
-        elif fresh_proxy and jump_ratio < 1.2 and abs(lm - lk) > 0.25 and abs(flow30) < 0.30:
-            # Calm regime retail overshoot: gently fade market back toward physics fair value
-            fade = max(-0.35, min(0.35, 0.30 * (lm - lk))) * tail_info_scale
+        elif fresh_proxy and jump_ratio < 1.5 and abs(lm - lk) > 0.20 and abs(flow30) < 0.35:
+            # Calm regime retail overshoot: fade market back toward physics fair value
+            fade = max(-0.50, min(0.50, 0.45 * (lm - lk))) * tail_info_scale
             p4 = _clamp_prob(sigmoid(lk + fade))
             rat4 = f"Calm overshoot fade Δlogit={fade:+.2f} (J={jump_ratio:.2f})"
         else:
@@ -373,8 +376,8 @@ class SeniorQuantDesk:
         )
 
         # --- Pod 5: Market Anchor & Liquidity Maker ---
-        # Tightly anchored to Kalshi market mid + online-learned FTRL residual, scaled by adverse-selection safety
-        adverse_caution = max(0.20, min(0.75, 1.0 - 8.0 * adverse_selection_delta))
+        # Uses online-learned FTRL estimate without redundant double-shrinkage when adverse selection is normal
+        adverse_caution = max(0.35, min(0.95, 1.0 - 6.0 * adverse_selection_delta))
         p5 = _clamp_prob(sigmoid(lk + adverse_caution * (lf - lk)))
         pods["liquidity_maker"] = PodEstimate(
             pod_id="liquidity_maker",
