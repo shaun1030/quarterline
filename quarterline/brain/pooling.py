@@ -54,13 +54,14 @@ class FTRLLogOddsPooler:
         self.l2 = l2
 
         d = len(FEATURE_NAMES)
-        # Warm-start prior weights: a1 = a2 = 0.5 (or a1=0, a2=1 for microstructure-only)
+        # Market-anchored warm-start prior weights: trust Kalshi market 85% / model 15% on cold-start
+        # so uncalibrated cold-start parameters never overbet taker fees against sharp market makers.
         self.w_prior = np.zeros(d, dtype=float)
         if microstructure_only:
             self.w_prior[2] = 1.0
         else:
-            self.w_prior[1] = 0.5
-            self.w_prior[2] = 0.5
+            self.w_prior[1] = 0.15
+            self.w_prior[2] = 0.85
 
         # FTRL-Proximal state (learning delta_w around w_prior so regularization shrinks toward prior!)
         self.z = np.zeros(d, dtype=float)

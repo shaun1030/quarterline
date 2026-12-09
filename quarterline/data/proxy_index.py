@@ -21,19 +21,45 @@ DEVIATION_FROM_MID = {
     "ETH": 0.010,  # 1.0%
     "SOL": 0.010,  # 1.0%
     "XRP": 0.010,  # 1.0%
+    "DOGE": 0.015,
+    "NEAR": 0.015,
+    "ZEC": 0.015,
+    "BNB": 0.010,
+    "HYPE": 0.015,
 }
 OUTLIER_THRESHOLD = {
     "BTC": 0.05,
     "ETH": 0.05,
     "SOL": 0.05,
     "XRP": 0.10,
+    "DOGE": 0.10,
+    "NEAR": 0.10,
+    "ZEC": 0.10,
+    "BNB": 0.10,
+    "HYPE": 0.10,
 }
 RETRIEVAL_LAG_THRESHOLD_S = 10.0
 
-COINBASE_PAIRS = {"BTC": "BTC-USD", "ETH": "ETH-USD", "SOL": "SOL-USD", "XRP": "XRP-USD"}
-KRAKEN_PAIRS = {"BTC": "XBTUSD", "ETH": "ETHUSD", "SOL": "SOLUSD", "XRP": "XRPUSD"}
-BITSTAMP_PAIRS = {"BTC": "btcusd", "ETH": "ethusd", "SOL": "solusd", "XRP": "xrpusd"}
-GEMINI_PAIRS = {"BTC": "btcusd", "ETH": "ethusd", "SOL": "solusd"}
+COINBASE_PAIRS = {
+    "BTC": "BTC-USD",
+    "ETH": "ETH-USD",
+    "SOL": "SOL-USD",
+    "XRP": "XRP-USD",
+    "DOGE": "DOGE-USD",
+    "NEAR": "NEAR-USD",
+    "ZEC": "ZEC-USD",
+}
+KRAKEN_PAIRS = {
+    "BTC": "XBTUSD",
+    "ETH": "ETHUSD",
+    "SOL": "SOLUSD",
+    "XRP": "XRPUSD",
+    "DOGE": "XDGUSD",
+    "NEAR": "NEARUSD",
+    "ZEC": "ZECUSD",
+}
+BITSTAMP_PAIRS = {"BTC": "btcusd", "ETH": "ethusd", "SOL": "solusd", "XRP": "xrpusd", "DOGE": "dogeusd"}
+GEMINI_PAIRS = {"BTC": "btcusd", "ETH": "ethusd", "SOL": "solusd", "DOGE": "dogeusd", "ZEC": "zecusd"}
 
 
 @dataclass
@@ -233,7 +259,8 @@ class ProxyIndexFeed:
     """Streams live L2 orderbooks from Coinbase, Kraken, Bitstamp, Gemini and computes CF RTI proxy."""
 
     def __init__(self, coins: list[str] | None = None) -> None:
-        self.coins: set[str] = set(c.upper() for c in (coins or ["BTC", "ETH", "SOL", "XRP"]))
+        default_coins = ["BTC", "ETH", "SOL", "XRP", "DOGE", "NEAR", "ZEC"]
+        self.coins: set[str] = set(c.upper() for c in (coins or default_coins))
         self._books: dict[tuple[str, str], VenueOrderbook] = {}
         self.latest_price: dict[str, float] = {}
         self.latest_ts: dict[str, float] = {}
@@ -276,8 +303,16 @@ class ProxyIndexFeed:
             self._client = None
 
     async def _kraken_ws_loop(self) -> None:
-        """Free public Kraken WS v2 real-time ticker/best-bid-ask stream for BTC/ETH/SOL/XRP."""
-        kraken_v2 = {"BTC": "BTC/USD", "ETH": "ETH/USD", "SOL": "SOL/USD", "XRP": "XRP/USD"}
+        """Free public Kraken WS v2 real-time ticker/best-bid-ask stream for all supported spot coins."""
+        kraken_v2 = {
+            "BTC": "BTC/USD",
+            "ETH": "ETH/USD",
+            "SOL": "SOL/USD",
+            "XRP": "XRP/USD",
+            "DOGE": "DOGE/USD",
+            "NEAR": "NEAR/USD",
+            "ZEC": "ZEC/USD",
+        }
         rev_v2 = {v: k for k, v in kraken_v2.items()}
         while self._running:
             try:

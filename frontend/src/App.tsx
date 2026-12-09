@@ -862,6 +862,40 @@ export default function App() {
           {!selectedTicker && tab === "bandit" && banditData && (
             <div className="space-y-4">
               <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                  <div>
+                    <h2 className="text-sm font-bold">Senior Quant Desk — 5-Pod Hedge Meta-Allocator</h2>
+                    <div className="text-[11px] text-zinc-400">Online Multiplicative Weights automatically promotes pods beating Kalshi mid and widens uncertainty when pods disagree</div>
+                  </div>
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                    5 Active Specialist Pods
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-2.5 text-xs tabular-nums">
+                  {Object.entries(banditData.quant_desk?.pods || {}).map(([pid, pod]: any) => (
+                    <div key={pid} className="p-3 rounded-xl border border-zinc-800 bg-zinc-950 flex flex-col justify-between gap-2">
+                      <div>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-bold text-zinc-100">{pod.name}</span>
+                          <span className="text-xs font-extrabold text-emerald-400">{(pod.weight * 100).toFixed(1)}%</span>
+                        </div>
+                        <div className="text-[10px] text-zinc-400 mt-0.5">{pod.role}</div>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
+                        <div className="h-full bg-emerald-500" style={{ width: `${Math.min(100, Math.round(pod.weight * 100))}%` }} />
+                      </div>
+                      <div className="grid grid-cols-2 gap-1 text-[10px] text-zinc-400 pt-1 border-t border-zinc-800/80">
+                        <div>Windows: <span className="text-zinc-200">{pod.windows}</span></div>
+                        <div>Beat Mkt: <span className="text-zinc-200">{pod.beat_mkt_rate}%</span></div>
+                        <div>LogLoss: <span className="text-zinc-200">{pod.avg_log_loss}</span></div>
+                        <div>Edge: <span className={pod.edge_vs_mkt >= 0 ? "text-emerald-400" : "text-red-400"}>{pod.edge_vs_mkt >= 0 ? "+" : ""}{pod.edge_vs_mkt}</span></div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4">
                 <div className="flex justify-between mb-3">
                   <h2 className="text-sm font-bold">Appetite Bandit Shadow Ledgers (Active κ = {banditData.active_kappa}×)</h2>
                   <span className="text-xs text-emerald-400">Champion: {banditData.champion_version}</span>

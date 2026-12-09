@@ -13,6 +13,7 @@ import numpy as np
 
 from quarterline.brain.bandit import AppetiteBandit
 from quarterline.brain.combos import ComboEstimator
+from quarterline.brain.desk import DeskEvaluation, SeniorQuantDesk
 from quarterline.brain.features import MarketFeatures, extract_market_features
 from quarterline.brain.governance import ModelGovernance
 from quarterline.brain.kernel import settlement_average_probability
@@ -67,6 +68,7 @@ class MarketModelDiagnostics:
     n_eff: float
     features: MarketFeatures
     feature_vector: np.ndarray
+    desk_eval: DeskEvaluation | None = None
 
 
 @dataclass
@@ -97,12 +99,13 @@ class QuarterlineBrain:
         self.combo_estimator = ComboEstimator(initial_v=combo_initial_markup)
         self.bandit = AppetiteBandit(starting_bankroll=starting_bankroll)
         self.governance = ModelGovernance()
+        self.desk = SeniorQuantDesk()
 
         # Rolling per-coin returns for Gaussian copula correlation matrix
         self._coin_returns: dict[str, deque[tuple[int, float]]] = {}
         self._prev_spread: dict[str, float] = {}
-        # Training buffer per active market: stores sampled feature vectors for online FTRL update on settlement
-        self._window_training_rows: dict[str, list[tuple[np.ndarray, float, float, float, float]]] = {}
+        # Training buffer per active market: stores sampled feature vectors + pod views for online settlement updates
+        self._window_training_rows: dict[str, list[tuple[np.ndarray, float, float, float, float, float, dict[str, float]]]] = {}
 
     def _get_vol(self, coin: str) -> MultiHorizonVolatilityMixer:
         c = coin.upper()
@@ -209,12 +212,14 @@ class QuarterlineBrain:
 
             micro_only = ctx.model_mode != "settlement_kernel" or ctx.coin is None or ctx.target_k is None or ctx.proxy_price is None
 
+            jump_ratio = 0.0
             if not micro_only and ctx.coin and ctx.proxy_price and ctx.target_k:
                 vol = self._get_vol(ctx.coin)
                 basis = self._get_basis(ctx.coin)
                 sigma = vol.get_sigma(now.timestamp())
                 mu = vol.get_mu(perp_ret5=ctx.perp_ret5)
                 nu = vol.get_nu()
+                jump_ratio = vol.jump_ratio()
                 k_out = settlement_average_probability(
                     spot_price=ctx.proxy_price,
                     target_k=ctx.target_k,
@@ -261,15 +266,41 @@ class QuarterlineBrain:
                 btc_ret30=feats.btc_ret30,
                 spread_change=feats.spread_change,
             )
-            p_star = pooler.predict(x_vec)
+            p_ftrl = pooler.predict(x_vec)
 
             post = self._get_posterior(ctx.series_ticker)
-            n_eff = post.n_eff
+            desk_eval = self.desk.evaluate(
+                series_ticker=ctx.series_ticker,
+                p_model=p_model,
+                p_mkt=p_mkt,
+                p_ftrl=p_ftrl,
+                n_eff_cal=post.n_eff,
+                seconds_remaining=rem,
+                microstructure_only=micro_only,
+                proxy_price=ctx.proxy_price,
+                proxy_staleness_s=ctx.proxy_staleness_s,
+                imbalance=feats.imbalance,
+                flow30=feats.flow30,
+                flow120=feats.flow120,
+                spread=feats.spread,
+                spread_change=feats.spread_change,
+                perp_basis=feats.perp_basis,
+                perp_ret5=feats.perp_ret5,
+                perp_ret30=feats.perp_ret30,
+                btc_ret5=feats.btc_ret5,
+                btc_ret30=feats.btc_ret30,
+                jump_ratio=jump_ratio,
+                adverse_selection_delta=self.maker_model.adverse_selection_delta,
+                coin=ctx.coin,
+            )
+            p_star = desk_eval.p_desk
+            n_eff = desk_eval.n_eff_adjusted
 
-            # Sample up to 6 training snapshots per window for online FTRL update on settlement
+            # Sample up to 6 training snapshots per window for online FTRL + Senior Quant Desk updates on settlement
             buf = self._window_training_rows.setdefault(ctx.ticker, [])
             if len(buf) < 6 and (not buf or abs(buf[-1][4] - rem) >= 120.0):
-                buf.append((x_vec, p_model, p_star, ctx.proxy_price or 0.0, rem))
+                active_pod_probs = {pid: est.p_est for pid, est in desk_eval.pod_estimates.items() if est.active}
+                buf.append((x_vec, p_model, p_star, ctx.proxy_price or 0.0, rem, p_mkt, active_pod_probs))
 
             diagnostics[ctx.ticker] = MarketModelDiagnostics(
                 ticker=ctx.ticker,
@@ -286,6 +317,7 @@ class QuarterlineBrain:
                 n_eff=n_eff,
                 features=feats,
                 feature_vector=x_vec,
+                desk_eval=desk_eval,
             )
 
             # Re-evaluate existing resting orders: cancel if stale or moved away from best quote
@@ -514,22 +546,32 @@ class QuarterlineBrain:
         if coin and official_value and proxy_60s_avg:
             basis_err = self._get_basis(coin).update(official_value, proxy_60s_avg)
 
-        # 2. Update FTRL pooling weights, Beta calibration posterior, and Vol mixer
+        # 2. Update FTRL pooling weights, Senior Quant Desk Hedge weights, Beta calibration posterior, and Vol mixer
         rows = self._window_training_rows.pop(ticker, [])
         if rows:
             pooler = self._get_pooler(series_ticker, microstructure_only=(coin is None))
             pooler.update_window([r[0] for r in rows], outcome)
 
+            mid_row = rows[len(rows) // 2]
             post = self._get_posterior(series_ticker)
             # Record mid-window representative prediction for calibration
-            rep_p_star = rows[len(rows) // 2][2]
+            rep_p_star = mid_row[2]
             post.record(rep_p_star, outcome)
+
+            # Update Head-of-Desk Hedge weights & pod scorecards on settled window
+            if len(mid_row) >= 7 and mid_row[6]:
+                self.desk.update_on_settlement(
+                    series_ticker=series_ticker,
+                    pod_probs=mid_row[6],
+                    p_mkt=mid_row[5],
+                    outcome=outcome,
+                )
 
             if coin and target_k:
                 vol = self._get_vol(coin)
-                rep_p_model = rows[len(rows) // 2][1]
-                rep_spot = rows[len(rows) // 2][3]
-                rep_rem = rows[len(rows) // 2][4]
+                rep_p_model = mid_row[1]
+                rep_spot = mid_row[3]
+                rep_rem = mid_row[4]
                 if rep_spot > 0:
                     vol.online_update_from_settlement(
                         p_model=rep_p_model,
@@ -560,6 +602,7 @@ class QuarterlineBrain:
             "combo_estimator": self.combo_estimator.to_dict(),
             "bandit": self.bandit.to_dict(),
             "governance": self.governance.to_dict(),
+            "desk": self.desk.to_dict(),
         }
 
     def load_state(self, d: dict[str, Any]) -> None:
@@ -575,3 +618,5 @@ class QuarterlineBrain:
             self.bandit = AppetiteBandit.from_dict(d["bandit"])
         if "governance" in d:
             self.governance = ModelGovernance.from_dict(d["governance"])
+        if "desk" in d:
+            self.desk = SeniorQuantDesk.from_dict(d["desk"])

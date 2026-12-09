@@ -16,7 +16,8 @@ class PerpLeadLagFeed:
     """Streams real-time perpetual futures mids via free Hyperliquid WebSocket with OKX/REST fallback."""
 
     def __init__(self, coins: list[str] | None = None) -> None:
-        self.coins: set[str] = set(c.upper() for c in (coins or ["BTC", "ETH", "SOL", "XRP"]))
+        default_coins = ["BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "HYPE", "NEAR", "ZEC"]
+        self.coins: set[str] = set(c.upper() for c in (coins or default_coins))
         self.latest_price: dict[str, float] = {}
         self.latest_ts: dict[str, float] = {}
         self.active_venue: str = "hyperliquid_ws"

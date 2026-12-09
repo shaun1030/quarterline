@@ -1,0 +1,161 @@
+"""Unit tests for the 5-Pod Senior Quant Desk + Head-of-Desk Hedge Meta-Allocator."""
+
+from __future__ import annotations
+
+from quarterline.brain.desk import POD_IDS, SeniorQuantDesk
+
+
+def test_desk_evaluates_all_five_pods_and_blends() -> None:
+    desk = SeniorQuantDesk()
+    ev = desk.evaluate(
+        series_ticker="KXBTC15M",
+        p_model=0.62,
+        p_mkt=0.52,
+        p_ftrl=0.55,
+        n_eff_cal=30.0,
+        seconds_remaining=240.0,
+        microstructure_only=False,
+        proxy_price=100000.0,
+        proxy_staleness_s=0.4,
+        imbalance=0.30,
+        flow30=0.25,
+        flow120=0.10,
+        spread=0.02,
+        spread_change=-0.005,
+        perp_basis=0.0005,
+        perp_ret5=0.0010,
+        perp_ret30=0.0015,
+        btc_ret5=0.0010,
+        btc_ret30=0.0015,
+        jump_ratio=0.4,
+        adverse_selection_delta=0.01,
+        coin="BTC",
+    )
+    assert set(ev.pod_estimates.keys()) == set(POD_IDS)
+    assert all(ev.pod_estimates[pid].active for pid in POD_IDS)
+    assert 0.52 < ev.p_desk < 0.70
+    assert abs(sum(ev.pod_weights_used.values()) - 1.0) < 1e-6
+
+
+def test_disagreement_widens_posterior_uncertainty() -> None:
+    desk = SeniorQuantDesk()
+    # Aligned pods (all near 0.52) -> high n_eff
+    aligned = desk.evaluate(
+        series_ticker="KXETH15M",
+        p_model=0.53,
+        p_mkt=0.52,
+        p_ftrl=0.525,
+        n_eff_cal=50.0,
+        seconds_remaining=300.0,
+        microstructure_only=False,
+        proxy_price=3500.0,
+        proxy_staleness_s=0.3,
+        imbalance=0.02,
+        flow30=0.02,
+        flow120=0.01,
+        spread=0.02,
+        spread_change=0.0,
+        perp_basis=0.0,
+        perp_ret5=0.0,
+        perp_ret30=0.0,
+        btc_ret5=0.0,
+        btc_ret30=0.0,
+        jump_ratio=0.2,
+        adverse_selection_delta=0.01,
+        coin="ETH",
+    )
+    # Conflicting pods (settlement says 0.85 while perp/flow say bearish) -> much lower n_eff
+    conflicting = desk.evaluate(
+        series_ticker="KXETH15M",
+        p_model=0.85,
+        p_mkt=0.50,
+        p_ftrl=0.52,
+        n_eff_cal=50.0,
+        seconds_remaining=180.0,
+        microstructure_only=False,
+        proxy_price=3500.0,
+        proxy_staleness_s=0.3,
+        imbalance=-0.80,
+        flow30=-0.80,
+        flow120=-0.50,
+        spread=0.02,
+        spread_change=0.0,
+        perp_basis=-0.002,
+        perp_ret5=-0.004,
+        perp_ret30=-0.005,
+        btc_ret5=-0.003,
+        btc_ret30=-0.004,
+        jump_ratio=0.2,
+        adverse_selection_delta=0.01,
+        coin="ETH",
+    )
+    assert conflicting.disagreement_var > aligned.disagreement_var * 10.0
+    assert conflicting.n_eff_adjusted < aligned.n_eff_adjusted
+
+
+def test_hedge_promotes_winning_pod_and_mutes_losing_pod() -> None:
+    desk = SeniorQuantDesk()
+    for i in range(25):
+        outcome = 1 if i % 2 == 0 else 0
+        good_p = 0.82 if outcome == 1 else 0.18
+        bad_p = 0.25 if outcome == 1 else 0.75
+        desk.update_on_settlement(
+            series_ticker="KXSOL15M",
+            pod_probs={
+                "settlement_physics": good_p,
+                "lead_lag_perp": bad_p,
+                "microstructure_flow": 0.50,
+                "tail_reversion": 0.50,
+                "liquidity_maker": 0.50,
+            },
+            p_mkt=0.50,
+            outcome=outcome,
+        )
+    w = desk._get_series_desk("KXSOL15M").normalized_weights()
+    assert w["settlement_physics"] > 0.75
+    assert w["lead_lag_perp"] < 0.08
+
+
+def test_settlement_physics_abstains_on_stale_or_missing_proxy() -> None:
+    desk = SeniorQuantDesk()
+    ev = desk.evaluate(
+        series_ticker="KXCRYPTOLEAD15M",
+        p_model=0.90,
+        p_mkt=0.50,
+        p_ftrl=0.50,
+        n_eff_cal=20.0,
+        seconds_remaining=300.0,
+        microstructure_only=True,
+        proxy_price=None,
+        proxy_staleness_s=60.0,
+        imbalance=0.1,
+        flow30=0.1,
+        flow120=0.0,
+        spread=0.02,
+        spread_change=0.0,
+        perp_basis=0.0,
+        perp_ret5=0.0,
+        perp_ret30=0.0,
+        btc_ret5=0.0,
+        btc_ret30=0.0,
+        jump_ratio=0.0,
+        adverse_selection_delta=0.01,
+        coin=None,
+    )
+    assert not ev.pod_estimates["settlement_physics"].active
+    assert "settlement_physics" not in ev.pod_weights_used
+
+
+def test_desk_serialization_roundtrip() -> None:
+    desk = SeniorQuantDesk()
+    desk.update_on_settlement(
+        series_ticker="KXBTC15M",
+        pod_probs={"settlement_physics": 0.75, "liquidity_maker": 0.50},
+        p_mkt=0.50,
+        outcome=1,
+    )
+    restored = SeniorQuantDesk.from_dict(desk.to_dict())
+    s1 = desk.global_summary()
+    s2 = restored.global_summary()
+    assert s1["pods"]["settlement_physics"]["weight"] == s2["pods"]["settlement_physics"]["weight"]
+    assert s1["pods"]["settlement_physics"]["windows"] == 1

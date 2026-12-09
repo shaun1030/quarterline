@@ -772,9 +772,12 @@ async def get_calibration() -> dict[str, Any]:
 
 @app.get("/api/bandit", dependencies=[Depends(verify_auth)])
 async def get_bandit() -> dict[str, Any]:
+    from quarterline.brain.desk import SeniorQuantDesk
+
     brain_state = await _load_bot_state("brain")
     bandit = brain_state.get("bandit", {"active_kappa": 0.75, "arms": {}})
     gov = brain_state.get("governance", {"champion_version": "champion_v1", "models": {}, "promotion_history": []})
+    desk = SeniorQuantDesk.from_dict(brain_state["desk"]) if "desk" in brain_state else SeniorQuantDesk()
 
     async with session_scope() as session:
         reg = (await session.execute(select(ModelRegistry))).scalars().all()
@@ -783,6 +786,7 @@ async def get_bandit() -> dict[str, Any]:
     return {
         "active_kappa": bandit.get("active_kappa", 0.75),
         "arms": bandit.get("arms", {}),
+        "quant_desk": desk.global_summary(),
         "champion_version": gov.get("champion_version", "champion_v1"),
         "models": gov.get("models", {}),
         "registry": [

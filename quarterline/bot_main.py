@@ -184,10 +184,16 @@ class QuarterlineBot:
         # 1. Refresh universe every 10 minutes
         await self.recorder.refresh_universe()
 
-        # 2. Update brain vol mixers from latest proxy ticks
+        # 2. Update brain vol mixers from latest spot proxy ticks (fallback to Hyperliquid perp for coins without USD spot)
+        seen_coins: set[str] = set()
         for coin, price in list(self.proxy_feed.latest_price.items()):
             ts = self.proxy_feed.latest_ts.get(coin, time.time())
             self.brain.on_proxy_tick(coin, price, ts)
+            seen_coins.add(coin)
+        for coin, price in list(self.perp_feed.latest_price.items()):
+            if coin not in seen_coins:
+                ts = self.perp_feed.latest_ts.get(coin, time.time())
+                self.brain.on_proxy_tick(coin, price, ts)
 
         # 3. Poll due Kalshi markets & trades
         books, new_trades = await self.recorder.poll_due_markets()
@@ -325,6 +331,12 @@ class QuarterlineBot:
                 if coin and rem <= 60.0:
                     obs_avg, _ = self.proxy_feed.get_window_average(coin, ct.timestamp() - 60.0, now.timestamp())
 
+                px_price = self.proxy_feed.latest_price.get(coin) if coin else None
+                px_stale = self.proxy_feed.get_staleness(coin) if coin else 0.0
+                if px_price is None and coin and coin in self.perp_feed.latest_price:
+                    px_price = self.perp_feed.latest_price[coin]
+                    px_stale = max(0.0, time.time() - self.perp_feed.latest_ts.get(coin, time.time()))
+
                 contexts.append(
                     MarketSnapshotContext(
                         ticker=tkr,
@@ -339,8 +351,8 @@ class QuarterlineBot:
                         maker_multiplier=ds.maker_multiplier if ds else 0.0,
                         orderbook=ob,
                         recent_trades=self._recent_trades_cache.get(tkr, []),
-                        proxy_price=self.proxy_feed.latest_price.get(coin) if coin else None,
-                        proxy_staleness_s=self.proxy_feed.get_staleness(coin) if coin else 0.0,
+                        proxy_price=px_price,
+                        proxy_staleness_s=px_stale,
                         observed_60s_avg=obs_avg,
                         perp_price=self.perp_feed.latest_price.get(coin) if coin else None,
                         perp_ret5=self.perp_feed.get_recent_return(coin, 5.0) if coin else 0.0,
