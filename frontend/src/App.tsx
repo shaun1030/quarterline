@@ -32,6 +32,7 @@ import {
   YAxis,
 } from "recharts";
 import { apiFetch, fmtCents, fmtCountdown, fmtUsd } from "./api";
+import LiveEquityChart, { LivePoint } from "./LiveEquityChart";
 
 type TabKey =
   | "portfolio"
@@ -79,11 +80,9 @@ export default function App() {
   const [flashClass, setFlashClass] = useState("");
   const prevEquityRef = useRef<number | null>(null);
 
-  // Continuous scrolling LIVE chart buffer (5-minute rolling window, ticks smoothly even when flat)
-  const LIVE_WINDOW_MS = 5 * 60 * 1000;
-  const [livePoints, setLivePoints] = useState<Array<{ tsMs: number; ts: string; equity_singles: number; equity_all: number }>>([]);
-  const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
-  const latestPortfolioRef = useRef<any>(null);
+  // Continuous 60 FPS canvas LIVE chart buffer (2-minute rolling window)
+  const LIVE_WINDOW_MS = 2 * 60 * 1000;
+  const [livePoints, setLivePoints] = useState<LivePoint[]>([]);
   const liveSeededRef = useRef<boolean>(false);
 
   const [portfolio, setPortfolio] = useState<any>(null);
@@ -137,39 +136,28 @@ export default function App() {
     const now = Date.now();
     const cutoff = now - LIVE_WINDOW_MS;
     const raw: any[] = p?.equity_curve || [];
-    const parsed = raw
+    const parsed: LivePoint[] = raw
       .map((pt) => ({
         tsMs: new Date(pt.ts).getTime(),
-        ts: pt.ts,
         equity_singles: Number(pt.equity_singles),
         equity_all: Number(pt.equity_all),
       }))
       .filter((pt) => !Number.isNaN(pt.tsMs))
       .sort((a, b) => a.tsMs - b.tsMs);
 
-    const inWindow = parsed.filter((pt) => pt.tsMs >= cutoff);
     const eqS = Number(p.equity_singles);
     const eqA = Number(p.equity_all);
-    const seeded: Array<{ tsMs: number; ts: string; equity_singles: number; equity_all: number }> = [];
+    const seeded: LivePoint[] = [];
 
-    // Anchor at the left edge of the rolling window so a horizontal line is visible immediately
-    const prior = parsed.filter((pt) => pt.tsMs < cutoff);
+    const prior = parsed.filter((pt) => pt.tsMs <= cutoff);
+    const inWindow = parsed.filter((pt) => pt.tsMs > cutoff && pt.tsMs <= now);
     const anchorEqS = prior.length > 0 ? prior[prior.length - 1].equity_singles : inWindow.length > 0 ? inWindow[0].equity_singles : eqS;
     const anchorEqA = prior.length > 0 ? prior[prior.length - 1].equity_all : inWindow.length > 0 ? inWindow[0].equity_all : eqA;
-    seeded.push({
-      tsMs: cutoff,
-      ts: new Date(cutoff).toISOString(),
-      equity_singles: anchorEqS,
-      equity_all: anchorEqA,
-    });
-    for (const pt of inWindow) {
-      if (pt.tsMs > cutoff && pt.tsMs <= now) seeded.push(pt);
-    }
-    const last = seeded[seeded.length - 1];
-    if (!last || now - last.tsMs > 200 || last.equity_singles !== eqS || last.equity_all !== eqA) {
-      seeded.push({ tsMs: now, ts: new Date(now).toISOString(), equity_singles: eqS, equity_all: eqA });
-    }
-    setLiveNowMs(now);
+
+    seeded.push({ tsMs: cutoff, equity_singles: anchorEqS, equity_all: anchorEqA });
+    for (const pt of inWindow) seeded.push(pt);
+    seeded.push({ tsMs: now, equity_singles: eqS, equity_all: eqA });
+
     setLivePoints(seeded);
     liveSeededRef.current = true;
   };
@@ -184,7 +172,6 @@ export default function App() {
     }
 
     const handlePortfolioUpdate = (p: any) => {
-      latestPortfolioRef.current = p;
       const nextEq = p.equity_singles;
       if (prevEquityRef.current !== null && nextEq !== prevEquityRef.current) {
         setFlashClass(nextEq > prevEquityRef.current ? "flash-up" : "flash-down");
@@ -202,15 +189,15 @@ export default function App() {
           const eqA = Number(p.equity_all);
           setLivePoints((prev) => {
             const last = prev[prev.length - 1];
-            if (last && last.equity_singles === eqS && last.equity_all === eqA && now - last.tsMs < 400) {
+            const changed = !last || last.equity_singles !== eqS || last.equity_all !== eqA;
+            if (!changed && last && now - last.tsMs < 3000) {
               return prev;
             }
-            const cutoff = now - LIVE_WINDOW_MS;
-            const next = [...prev, { tsMs: now, ts: new Date(now).toISOString(), equity_singles: eqS, equity_all: eqA }];
-            const firstIn = next.findIndex((pt) => pt.tsMs >= cutoff);
-            return firstIn > 1 ? next.slice(firstIn - 1) : next;
+            const keepCutoff = now - LIVE_WINDOW_MS - 30_000;
+            const next = [...prev, { tsMs: now, equity_singles: eqS, equity_all: eqA }];
+            const firstKeep = next.findIndex((pt) => pt.tsMs >= keepCutoff);
+            return firstKeep > 1 ? next.slice(firstKeep - 1) : next;
           });
-          setLiveNowMs(now);
         }
       }
     };
@@ -250,32 +237,6 @@ export default function App() {
       es?.close();
       if (pollTimer) clearInterval(pollTimer);
     };
-  }, [authed, rangeKey]);
-
-  // Continuous 500ms ticker for LIVE mode so the chart scrolls horizontally nonstop even when value is flat
-  useEffect(() => {
-    if (!authed || rangeKey !== "LIVE") return;
-    const timer = setInterval(() => {
-      const p = latestPortfolioRef.current;
-      if (!p) return;
-      const now = Date.now();
-      const cutoff = now - LIVE_WINDOW_MS;
-      const eqS = Number(p.equity_singles);
-      const eqA = Number(p.equity_all);
-      setLiveNowMs(now);
-      setLivePoints((prev) => {
-        if (prev.length === 0) {
-          return [
-            { tsMs: cutoff, ts: new Date(cutoff).toISOString(), equity_singles: eqS, equity_all: eqA },
-            { tsMs: now, ts: new Date(now).toISOString(), equity_singles: eqS, equity_all: eqA },
-          ];
-        }
-        const next = [...prev, { tsMs: now, ts: new Date(now).toISOString(), equity_singles: eqS, equity_all: eqA }];
-        const firstIn = next.findIndex((pt) => pt.tsMs >= cutoff);
-        return firstIn > 1 ? next.slice(firstIn - 1) : next;
-      });
-    }, 500);
-    return () => clearInterval(timer);
   }, [authed, rangeKey]);
 
   // Fetch tab-specific data on navigation
@@ -648,35 +609,12 @@ export default function App() {
             const displayedCash = includeCombos ? (portfolio.cash_all ?? portfolio.cash) : portfolio.cash;
             const displayedOpen = includeCombos ? (portfolio.open_positions_value_all ?? portfolio.open_positions_value) : portfolio.open_positions_value;
 
-            // Tight dynamic Y-axis domain in LIVE mode so small real-time ticks are clearly visible
-            const vals = curveData.map((pt) => Number(pt[curveKey])).filter((v) => !Number.isNaN(v));
-            const minV = vals.length > 0 ? Math.min(...vals) : displayedEquity;
-            const maxV = vals.length > 0 ? Math.max(...vals) : displayedEquity;
-            const spanV = maxV - minV;
-            const livePad = spanV < 0.01 ? 2 : Math.max(1, spanV * 0.2);
-            const yDomain: [any, any] = isLive ? [minV - livePad, maxV + livePad] : ["dataMin - 5", "dataMax + 5"];
-
             const fmtAxisTime = (val: string | number) => {
               const d = new Date(val);
               if (Number.isNaN(d.getTime())) return "";
-              if (isLive) {
-                return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
-              }
               return rangeKey === "1H" || rangeKey === "1D"
                 ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
                 : d.toLocaleDateString([], { month: "short", day: "numeric" });
-            };
-
-            const renderLiveDot = (props: any) => {
-              if (!isLive || props.index !== curveData.length - 1 || props.cx == null || props.cy == null) {
-                return null;
-              }
-              return (
-                <g key={`live-dot-${props.index}`}>
-                  <circle cx={props.cx} cy={props.cy} r={8} fill={strokeColor} fillOpacity={0.25} className="animate-ping" style={{ transformOrigin: `${props.cx}px ${props.cy}px` }} />
-                  <circle cx={props.cx} cy={props.cy} r={4} fill={strokeColor} stroke="#09090b" strokeWidth={1.5} />
-                </g>
-              );
             };
 
             return (
@@ -689,7 +627,7 @@ export default function App() {
                       {isLive && (
                         <span className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
                           <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                          LIVE 5M
+                          LIVE
                         </span>
                       )}
                     </div>
@@ -697,7 +635,7 @@ export default function App() {
                       {fmtUsd(displayedEquity)}
                     </div>
                     <div className={`text-sm font-semibold tabular-nums mt-1 ${isUp ? "text-emerald-500" : "text-red-500"}`}>
-                      {fmtUsd(rangeChange, true)} ({rangeChangePct >= 0 ? "+" : ""}{rangeChangePct.toFixed(2)}%) {isLive ? "LIVE (5m)" : rangeKey}
+                      {fmtUsd(rangeChange, true)} ({rangeChangePct >= 0 ? "+" : ""}{rangeChangePct.toFixed(2)}%) {isLive ? "LIVE (2m)" : rangeKey}
                     </div>
                   </div>
                   <div className="flex items-center gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-xs">
@@ -717,29 +655,23 @@ export default function App() {
                 </div>
 
                 <div className="h-60 mt-4">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <AreaChart data={curveData} margin={{ top: 10, right: 14, left: 0, bottom: 0 }}>
-                      <defs>
-                        <linearGradient id="eqGrad" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="5%" stopColor={strokeColor} stopOpacity={0.32} />
-                          <stop offset="95%" stopColor={strokeColor} stopOpacity={0} />
-                        </linearGradient>
-                      </defs>
-                      {isLive ? (
-                        <XAxis
-                          dataKey="tsMs"
-                          type="number"
-                          scale="time"
-                          domain={[liveNowMs - LIVE_WINDOW_MS, liveNowMs]}
-                          allowDataOverflow
-                          tickFormatter={fmtAxisTime}
-                          minTickGap={56}
-                          stroke="#71717a"
-                          fontSize={11}
-                          tickLine={false}
-                          axisLine={false}
-                        />
-                      ) : (
+                  {isLive ? (
+                    <LiveEquityChart
+                      points={livePoints}
+                      currentValue={displayedEquity}
+                      includeCombos={includeCombos}
+                      isUp={isUp}
+                      windowMs={LIVE_WINDOW_MS}
+                    />
+                  ) : (
+                    <ResponsiveContainer width="100%" height="100%">
+                      <AreaChart data={curveData} margin={{ top: 10, right: 14, left: 0, bottom: 0 }}>
+                        <defs>
+                          <linearGradient id="eqGrad" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="5%" stopColor={strokeColor} stopOpacity={0.32} />
+                            <stop offset="95%" stopColor={strokeColor} stopOpacity={0} />
+                          </linearGradient>
+                        </defs>
                         <XAxis
                           dataKey="ts"
                           tickFormatter={fmtAxisTime}
@@ -749,45 +681,43 @@ export default function App() {
                           tickLine={false}
                           axisLine={false}
                         />
-                      )}
-                      <YAxis
-                        domain={yDomain}
-                        tickFormatter={(v) => (isLive && spanV < 10 ? `$${Number(v).toFixed(2)}` : `$${Math.round(Number(v))}`)}
-                        width={isLive && spanV < 10 ? 58 : 48}
-                        stroke="#71717a"
-                        fontSize={11}
-                        tickLine={false}
-                        axisLine={false}
-                      />
-                      <ReferenceLine y={startVal} stroke="#52525b" strokeDasharray="3 3" />
-                      <Tooltip
-                        contentStyle={{
-                          backgroundColor: "#18181b",
-                          borderColor: "#27272a",
-                          borderRadius: "12px",
-                          fontSize: "12px",
-                        }}
-                        labelFormatter={(val) => {
-                          const d = new Date(isLive ? Number(val) : String(val));
-                          if (Number.isNaN(d.getTime())) return String(val);
-                          return isLive
-                            ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" })
-                            : d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-                        }}
-                        formatter={(v: any) => [fmtUsd(Number(v)), includeCombos ? "Equity (All)" : "Portfolio Value"]}
-                      />
-                      <Area
-                        type="monotone"
-                        dataKey={curveKey}
-                        stroke={strokeColor}
-                        strokeWidth={2.2}
-                        fill="url(#eqGrad)"
-                        dot={isLive ? renderLiveDot : false}
-                        activeDot={{ r: 4, fill: strokeColor, stroke: "#09090b", strokeWidth: 1.5 }}
-                        isAnimationActive={false}
-                      />
-                    </AreaChart>
-                  </ResponsiveContainer>
+                        <YAxis
+                          domain={["dataMin - 5", "dataMax + 5"]}
+                          tickFormatter={(v) => `$${Math.round(Number(v))}`}
+                          width={48}
+                          stroke="#71717a"
+                          fontSize={11}
+                          tickLine={false}
+                          axisLine={false}
+                        />
+                        <ReferenceLine y={startVal} stroke="#52525b" strokeDasharray="3 3" />
+                        <Tooltip
+                          contentStyle={{
+                            backgroundColor: "#18181b",
+                            borderColor: "#27272a",
+                            borderRadius: "12px",
+                            fontSize: "12px",
+                          }}
+                          labelFormatter={(val) => {
+                            const d = new Date(String(val));
+                            return Number.isNaN(d.getTime())
+                              ? String(val)
+                              : d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+                          }}
+                          formatter={(v: any) => [fmtUsd(Number(v)), includeCombos ? "Equity (All)" : "Portfolio Value"]}
+                        />
+                        <Area
+                          type="monotone"
+                          dataKey={curveKey}
+                          stroke={strokeColor}
+                          strokeWidth={2.2}
+                          fill="url(#eqGrad)"
+                          activeDot={{ r: 4, fill: strokeColor, stroke: "#09090b", strokeWidth: 1.5 }}
+                          isAnimationActive={false}
+                        />
+                      </AreaChart>
+                    </ResponsiveContainer>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap gap-1.5 mt-3">
