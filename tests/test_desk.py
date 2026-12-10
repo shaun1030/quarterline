@@ -342,4 +342,56 @@ def test_reconcile_resting_orders_and_marketable_limit_protection() -> None:
     assert ledger.cash == 500.0
 
 
+def test_mve_parlay_exclusion_and_bandit_regime_adaptation_and_late_window_clt() -> None:
+    from quarterline.brain.bandit import AppetiteBandit
+    from quarterline.brain.kernel import settlement_average_probability
+    from quarterline.data.universe import is_mve_parlay_market
+
+    # 1. MVE cross-category parlays must be excluded; genuine 15m crypto must pass
+    assert is_mve_parlay_market({"series_ticker": "KXMVECROSSCATEGORY", "ticker": "KXMVECROSSCATEGORY-S2026-ABC"})
+    assert is_mve_parlay_market({"series_ticker": "KXOTHER", "ticker": "KXOTHER-1", "mve_collection_ticker": "KXMVE-1"})
+    assert is_mve_parlay_market({"series_ticker": "KXOTHER", "ticker": "KXOTHER-1", "mve_selected_legs": [{"ticker": "A"}]})
+    assert not is_mve_parlay_market({"series_ticker": "KXSOL15M", "ticker": "KXSOL15M-26DEC09-15"})
+
+    # 2. Discounted Thompson Sampling adapts out of legacy pre-fix losing regime (no permanent 0.25x lock)
+    legacy_state = {
+        "active_kappa": 0.25,
+        "arms": {
+            str(k): {
+                "kappa": k,
+                "shadow_equity": 400.0,
+                "n_windows": 200,
+                "mean_log_ret": -0.004 * k,
+                "m2": 0.05 * k,
+                "equity_curve": [500.0, 400.0],
+            }
+            for k in [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+        },
+    }
+    bandit = AppetiteBandit.from_dict(legacy_state)
+    # Migrated eff_n must be capped so 200 stale pre-fix windows don't freeze kappa forever
+    assert bandit.arms[1.0].eff_n <= 6.0
+    # Feed 15 profitable post-fix windows (+1.5% at kappa=0.25 -> +6% unit return)
+    for _ in range(15):
+        bandit.update_all_shadows(0.015, live_kappa_used=0.25)
+    # Posterior mean of higher arms must now exceed 0.25x arm
+    assert bandit.arms[1.0].mean_log_ret > bandit.arms[0.25].mean_log_ret
+    chosen = [bandit.choose_kappa(seed=s) for s in range(20)]
+    assert sum(1 for k in chosen if k > 0.25) >= 15
+
+    # 3. Late-window 60s average CLT dilution: 5-sigma ITM with 20s left must NOT have phantom >1% reversal odds
+    out = settlement_average_probability(
+        spot_price=3015.0,
+        target_k=3000.0,
+        seconds_remaining=20.0,
+        sigma=0.00015,  # ~5-sigma above strike over 20s average
+        nu=4.5,
+        observed_avg_m=3014.0,
+    )
+    assert out.in_averaging_window
+    assert out.nu > 8.0
+    assert out.p_model > 0.995
+
+
+
 

@@ -118,14 +118,29 @@ def parse_series_rules_deterministic(
     )
 
 
+def is_mve_parlay_market(parsed: dict[str, Any]) -> bool:
+    """Detect Kalshi multi-variate event (MVE) cross-category/sports parlays with no 15m spot physics."""
+    st = str(parsed.get("series_ticker") or "").upper()
+    tkr = str(parsed.get("ticker") or "").upper()
+    if st.startswith("KXMVE") or tkr.startswith("KXMVE"):
+        return True
+    if parsed.get("mve_collection_ticker"):
+        return True
+    legs = parsed.get("mve_selected_legs")
+    if isinstance(legs, list) and len(legs) > 0:
+        return True
+    return False
+
+
 async def discover_15m_universe(
     client: KalshiPublicClient,
     llm_rules_parser: Any | None = None,
 ) -> tuple[dict[str, DiscoveredSeries], list[dict[str, Any]]]:
-    """Scan open markets and keep EVERY market whose open-to-close window is ~15 minutes.
+    """Scan open markets and keep EVERY genuine 15-minute single-event market.
 
-    Never relies on a hardcoded series list. Also checks any series with frequency='fifteen_min'
-    discovered via open events/markets.
+    Never relies on a hardcoded series list. Excludes multi-leg MVE cross-category parlays
+    (e.g. KXMVECROSSCATEGORY) that occasionally have 15m close windows during live events
+    but have zero spot/settlement pricing physics.
     """
     open_markets = await client.list_markets(status="open", limit=200, max_pages=10)
     matched_markets: dict[str, dict[str, Any]] = {}
@@ -133,6 +148,8 @@ async def discover_15m_universe(
 
     def _consider(raw_m: dict[str, Any]) -> None:
         parsed = client.parse_market_fields(raw_m)
+        if is_mve_parlay_market(parsed):
+            return
         ot, ct = parsed["open_time"], parsed["close_time"]
         if not ot or not ct:
             return

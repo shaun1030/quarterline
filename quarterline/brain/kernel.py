@@ -87,17 +87,24 @@ def settlement_average_probability(
     std_basis = s_adj * math.sqrt(tau2)
     std_a = math.sqrt(std_future * std_future + std_stale * std_stale + std_basis * std_basis)
 
+    # CLT kurtosis dilution: the 60-second settlement average sums 60 prices (and k_obs of them
+    # are already realized constants), diluting raw 1-second return excess kurtosis so fat 1s
+    # Student-t tails do not manufacture phantom 2-3% reversal odds on 1c late-window tickets.
+    clt_factor = max(4.0, min(14.0, 4.0 + k_obs / 6.0))
+    df_avg = min(30.0, 4.0 + (df - 4.0) * clt_factor) if df > 4.0 else min(30.0, df * 3.0)
+    t_scale_avg = math.sqrt((df_avg - 2.0) / df_avg)
+
     if std_a <= 1e-12:
         p = 1.0 if mean_a >= target_k else 0.0
         return KernelOutput(
             p_model=max(1e-5, min(1.0 - 1e-5, p)),
             mean_target_space=mean_a,
             std_target_space=0.0,
-            nu=df,
+            nu=df_avg,
             in_averaging_window=True,
         )
 
-    z = (target_k - mean_a) / (std_a * t_scale_factor)
-    p = float(stats.t.sf(z, df=df))
+    z = (target_k - mean_a) / (std_a * t_scale_avg)
+    p = float(stats.t.sf(z, df=df_avg))
     p = max(1e-5, min(1.0 - 1e-5, p))
-    return KernelOutput(p_model=p, mean_target_space=mean_a, std_target_space=std_a, nu=df, in_averaging_window=True)
+    return KernelOutput(p_model=p, mean_target_space=mean_a, std_target_space=std_a, nu=df_avg, in_averaging_window=True)

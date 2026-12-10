@@ -319,4 +319,6 @@ class KalshiPublicClient:
             "volume_fp": volume,
             "result": result.lower() if isinstance(result, str) else None,
             "expiration_value": exp_val,
+            "mve_collection_ticker": str(m.get("mve_collection_ticker") or ""),
+            "mve_selected_legs": m.get("mve_selected_legs") or [],
         }
