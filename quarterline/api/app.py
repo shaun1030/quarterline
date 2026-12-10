@@ -125,10 +125,11 @@ async def _load_bot_state(key: str) -> dict[str, Any]:
 
 @app.get("/api/portfolio", dependencies=[Depends(verify_auth)])
 async def get_portfolio(
-    range_key: str = Query(default="1D", pattern="^(1H|1D|1W|1M|ALL)$"),
+    range_key: str = Query(default="1D", pattern="^(LIVE|1H|1D|1W|1M|ALL)$"),
 ) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
     deltas = {
+        "LIVE": timedelta(minutes=10),
         "1H": timedelta(hours=1),
         "1D": timedelta(days=1),
         "1W": timedelta(weeks=1),
@@ -884,7 +885,7 @@ async def get_digests() -> dict[str, Any]:
 @app.get("/api/stream", dependencies=[Depends(verify_auth)])
 async def stream_updates(
     request: Request,
-    range_key: str = Query(default="1D", pattern="^(1H|1D|1W|1M|ALL)$"),
+    range_key: str = Query(default="1D", pattern="^(LIVE|1H|1D|1W|1M|ALL)$"),
 ) -> StreamingResponse:
     """Server-Sent Events (SSE) real-time push stream for live portfolio & markets."""
 
@@ -899,7 +900,7 @@ async def stream_updates(
                 yield f"data: {payload}\n\n"
             except Exception as exc:
                 yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(1.0 if range_key == "LIVE" else 1.5)
 
     return StreamingResponse(event_gen(), media_type="text/event-stream")
 
