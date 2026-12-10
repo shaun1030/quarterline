@@ -1,4 +1,5 @@
 .env
+.env.reviewer
 .venv/
 __pycache__/
 *.pyc
