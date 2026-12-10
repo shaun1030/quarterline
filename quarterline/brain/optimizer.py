@@ -187,15 +187,17 @@ def solve_joint_log_growth(
         y_vec = outcomes[:, i]
         n_vec = 1.0 - y_vec
 
-        # Minimal micro-tick friction only (marketable limits already protect taker execution,
-        # and live fills averaged -4.6c favorable improvement; no artificial 2.5c brake).
+        # Uncertainty-aware taker execution friction (spread crossing + posterior estimation uncertainty).
+        # Routes marginal 1-3c perceived edges to $0-fee passive maker orders while preserving taker
+        # execution whenever genuine edge clearly exceeds fee + spread + model uncertainty.
         if mk.yes_ask is not None and mk.yes_bid is not None and mk.yes_ask >= mk.yes_bid:
             book_spread = float(mk.yes_ask - mk.yes_bid)
         elif mk.no_ask is not None and mk.no_bid is not None and mk.no_ask >= mk.no_bid:
             book_spread = float(mk.no_ask - mk.no_bid)
         else:
             book_spread = 0.01
-        taker_slip = 0.15 * book_spread
+        post_std = math.sqrt(max(1e-6, mk.p_star * (1.0 - mk.p_star)) / (max(2.0, mk.n_eff) + 1.0))
+        taker_slip = 0.50 * book_spread + 0.35 * post_std
 
         sellable_yes = mk.held_yes if mk.sellable_yes is None else max(0.0, mk.sellable_yes)
         sellable_no = mk.held_no if mk.sellable_no is None else max(0.0, mk.sellable_no)
@@ -290,8 +292,8 @@ def solve_joint_log_growth(
                 )
             )
 
-        # 5. Resting Maker BUY YES (modeled with fill prob π and adverse selection δ; skip if holding NO to avoid boxing)
-        if mk.held_no <= 0.01 and mk.maker_yes_price is not None and mk.maker_yes_fill_prob > 0.01:
+        # 5. Resting Maker BUY YES (modeled with fill prob π and adverse selection δ; skip if holding NO or in-flight taker)
+        if not mk.has_pending_taker and mk.held_no <= 0.01 and mk.maker_yes_price is not None and mk.maker_yes_fill_prob > 0.01:
             q_p = mk.maker_yes_price
             maker_fee_u = mk.maker_multiplier * 0.0175 * q_p * (1.0 - q_p)
             cost_u = q_p + maker_fee_u
@@ -319,8 +321,8 @@ def solve_joint_log_growth(
                 )
             )
 
-        # 6. Resting Maker BUY NO (allows simultaneous two-sided quoting YES + NO when flat; skip if holding YES to avoid boxing)
-        if mk.held_yes <= 0.01 and mk.maker_no_price is not None and mk.maker_no_fill_prob > 0.01:
+        # 6. Resting Maker BUY NO (allows simultaneous two-sided quoting YES + NO when flat; skip if holding YES or in-flight taker)
+        if not mk.has_pending_taker and mk.held_yes <= 0.01 and mk.maker_no_price is not None and mk.maker_no_fill_prob > 0.01:
             q_p = mk.maker_no_price
             maker_fee_u = mk.maker_multiplier * 0.0175 * q_p * (1.0 - q_p)
             cost_u = q_p + maker_fee_u

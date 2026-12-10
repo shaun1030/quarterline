@@ -142,23 +142,42 @@ class PodScorecard:
 
 
 class SeriesQuantDesk:
-    """Per-series Hedge allocator across the 5 senior quant pods."""
+    """Per-series skill-aware Hedge allocator across the 5 senior quant pods."""
 
-    def __init__(self, series_ticker: str, eta: float = 0.35, min_weight: float = 0.03) -> None:
+    def __init__(self, series_ticker: str, eta: float = 0.60, min_weight: float = 0.01) -> None:
         self.series_ticker = series_ticker
         self.eta = eta
         self.min_weight = min_weight
+        self.desk_windows: int = 0
+        self.desk_ewm_edge: float = 0.0  # EWMA of (mkt_ll - desk_ll); positive = desk beats market
         self.scorecards: dict[str, PodScorecard] = {
             pid: PodScorecard(log_weight=math.log(DEFAULT_POD_PRIOR_WEIGHTS[pid]))
             for pid in POD_IDS
         }
 
+    def series_skill_multiplier(self) -> float:
+        """Empirical-Bayes shrinkage s_c in [0, 1] collapsing edge toward p_mkt on losing series."""
+        if self.desk_windows < 20:
+            return 1.0
+        if self.desk_ewm_edge >= 0.0:
+            return 1.0
+        # Smoothly shrink to 0 as EWMA log-loss deficit reaches -0.015 nats vs market
+        return max(0.0, min(1.0, 1.0 + self.desk_ewm_edge / 0.015))
+
     def normalized_weights(self, active_pods: list[str] | None = None) -> dict[str, float]:
         keys = active_pods if active_pods is not None else list(POD_IDS)
         if not keys:
             return {}
-        max_lw = max(self.scorecards[k].log_weight for k in keys)
-        raw = {k: math.exp(self.scorecards[k].log_weight - max_lw) for k in keys}
+        # Apply matched-window out-of-sample skill penalty so negative-edge pods rapidly decay
+        adj_lw: dict[str, float] = {}
+        for k in keys:
+            sc = self.scorecards[k]
+            pen = 0.0
+            if sc.windows >= 15 and sc.edge_vs_mkt < 0.0:
+                pen = max(-6.0, sc.edge_vs_mkt * 150.0)
+            adj_lw[k] = sc.log_weight + pen
+        max_lw = max(adj_lw.values())
+        raw = {k: math.exp(adj_lw[k] - max_lw) for k in keys}
         tot = sum(raw.values())
         if tot <= 0:
             eq = 1.0 / len(keys)
@@ -171,6 +190,17 @@ class SeriesQuantDesk:
         if not pod_probs:
             return
         mkt_ll = _log_loss(p_mkt, outcome)
+        active_keys = [pid for pid in pod_probs if pid in self.scorecards]
+        if active_keys:
+            w_before = self.normalized_weights(active_keys)
+            desk_logit = sum(w_before[pid] * logit(_clamp_prob(pod_probs[pid])) for pid in active_keys)
+            p_desk_est = _clamp_prob(sigmoid(desk_logit))
+            desk_ll = _log_loss(p_desk_est, outcome)
+            edge_obs = mkt_ll - desk_ll
+            self.desk_windows += 1
+            alpha = max(0.03, 1.0 / self.desk_windows)
+            self.desk_ewm_edge = (1.0 - alpha) * self.desk_ewm_edge + alpha * edge_obs
+
         losses: dict[str, float] = {}
         for pid, p in pod_probs.items():
             if pid not in self.scorecards:
@@ -222,6 +252,8 @@ class SeriesQuantDesk:
             "series_ticker": self.series_ticker,
             "eta": self.eta,
             "min_weight": self.min_weight,
+            "desk_windows": self.desk_windows,
+            "desk_ewm_edge": self.desk_ewm_edge,
             "scorecards": {k: v.to_dict() for k, v in self.scorecards.items()},
         }
 
@@ -229,9 +261,11 @@ class SeriesQuantDesk:
     def from_dict(cls, d: dict[str, Any]) -> SeriesQuantDesk:
         obj = cls(
             series_ticker=str(d["series_ticker"]),
-            eta=float(d.get("eta", 0.35)),
-            min_weight=float(d.get("min_weight", 0.03)),
+            eta=max(0.60, float(d.get("eta", 0.60))),
+            min_weight=min(0.01, float(d.get("min_weight", 0.01))),
         )
+        obj.desk_windows = int(d.get("desk_windows", 0))
+        obj.desk_ewm_edge = float(d.get("desk_ewm_edge", 0.0))
         raw_scs = d.get("scorecards", {})
         any_trained = any(int(sc_d.get("windows", 0)) > 0 for sc_d in raw_scs.values())
         if any_trained:
@@ -387,13 +421,14 @@ class SeniorQuantDesk:
             rationale=f"FTRL-anchored {p5:.1%} (mkt={p_mkt:.1%}, δ={adverse_selection_delta:.3f}, sp={spread:.3f})",
         )
 
-        # --- Head-of-Desk Hedge Aggregation ---
+        # --- Head-of-Desk Hedge Aggregation + Empirical-Bayes Per-Series Skill Shrinkage ---
         s_desk = self._get_series_desk(series_ticker)
         active_ids = [pid for pid, est in pods.items() if est.active]
         weights = s_desk.normalized_weights(active_ids)
 
         agg_logit = sum(weights[pid] * logit(pods[pid].p_est) for pid in active_ids)
-        p_desk = _clamp_prob(sigmoid(agg_logit))
+        skill_mult = s_desk.series_skill_multiplier()
+        p_desk = _clamp_prob(sigmoid(lk + skill_mult * (agg_logit - lk)))
 
         # Ensemble epistemic disagreement variance across active pods
         dis_var = sum(weights[pid] * ((pods[pid].p_est - p_desk) ** 2) for pid in active_ids)

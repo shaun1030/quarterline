@@ -14,7 +14,7 @@ class ConfidencePosterior:
     New series start with small n_eff, naturally widening posterior uncertainty.
     """
 
-    def __init__(self, series_family: str, *, base_n_eff: float = 40.0, max_n_eff: float = 250.0) -> None:
+    def __init__(self, series_family: str, *, base_n_eff: float = 15.0, max_n_eff: float = 150.0) -> None:
         self.series_family = series_family
         self.base_n_eff = base_n_eff
         self.max_n_eff = max_n_eff
@@ -61,7 +61,7 @@ class ConfidencePosterior:
         if n == 0:
             return self.base_n_eff
         ece = self.expected_calibration_error()
-        quality_factor = 1.0 / (1.0 + (ece / 0.06) ** 2)
+        quality_factor = 1.0 / (1.0 + (ece / 0.05) ** 2)
         raw = self.base_n_eff + n * quality_factor
         return float(max(self.base_n_eff, min(self.max_n_eff, raw)))
 
@@ -82,8 +82,8 @@ class ConfidencePosterior:
     def from_dict(cls, d: dict[str, Any]) -> ConfidencePosterior:
         obj = cls(
             series_family=str(d["series_family"]),
-            base_n_eff=max(40.0, float(d.get("base_n_eff", 40.0))),
-            max_n_eff=max(250.0, float(d.get("max_n_eff", 250.0))),
+            base_n_eff=15.0,
+            max_n_eff=150.0,
         )
         for p, y in d.get("history", []):
             obj.history.append((float(p), int(y)))

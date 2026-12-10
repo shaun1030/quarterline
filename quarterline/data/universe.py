@@ -119,10 +119,14 @@ def parse_series_rules_deterministic(
 
 
 def is_mve_parlay_market(parsed: dict[str, Any]) -> bool:
-    """Detect Kalshi multi-variate event (MVE) cross-category/sports parlays with no 15m spot physics."""
+    """Detect Kalshi MVE cross-category parlays or non-physics multi-asset leadership tournaments."""
     st = str(parsed.get("series_ticker") or "").upper()
     tkr = str(parsed.get("ticker") or "").upper()
     if st.startswith("KXMVE") or tkr.startswith("KXMVE"):
+        return True
+    # Multi-asset relative-return leadership tournaments (e.g. KXCRYPTOLEAD15M) have no single-coin
+    # floor_strike or 60s settlement average physics and systematically bleed alpha.
+    if st.startswith("KXCRYPTOLEAD") or tkr.startswith("KXCRYPTOLEAD"):
         return True
     if parsed.get("mve_collection_ticker"):
         return True

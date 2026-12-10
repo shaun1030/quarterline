@@ -8,8 +8,8 @@ from typing import Any
 
 import numpy as np
 
-KAPPA_ARMS = [0.75, 1.0, 1.25, 1.5, 2.0, 2.5]
-BANDIT_SCHEMA_VERSION = 2
+KAPPA_ARMS = [0.10, 0.20, 0.35, 0.50, 0.75, 1.0]
+BANDIT_SCHEMA_VERSION = 3
 
 
 @dataclass
@@ -17,10 +17,10 @@ class KappaArmState:
     kappa: float
     shadow_equity: float = 500.0
     n_windows: int = 0
-    eff_n: float = 0.0  # exponentially decayed effective sample count (Discounted Thompson Sampling)
+    eff_n: float = 0.0  # exponentially decayed effective sample count
     mean_log_ret: float = 0.0
     m2: float = 0.0  # exponentially weighted sum of squared deviations
-    decay: float = 0.92  # ~12.5-window (~3h) effective memory so regime shifts adapt quickly
+    decay: float = 0.985  # ~67-window (~16h) effective memory so short streaks cannot hijack sizing
     equity_curve: list[float] = field(default_factory=list)
 
     def record_window_return(self, log_return: float) -> None:
@@ -28,7 +28,7 @@ class KappaArmState:
         self.shadow_equity *= math.exp(r)
         self.n_windows += 1
 
-        # Discounted online mean & variance (West 1979 / Discounted Thompson Sampling)
+        # Discounted online mean & variance (West 1979)
         d = self.decay
         eff_prev = self.eff_n
         eff_new = d * eff_prev + 1.0
@@ -42,9 +42,25 @@ class KappaArmState:
         if len(self.equity_curve) > 500:
             self.equity_curve = self.equity_curve[-500:]
 
+    def lcb_score(self, z: float = 1.0) -> float:
+        """Lower Confidence Bound on discounted log-return (variance-penalized Kelly selection).
+
+        Variance scales with kappa^2 while mean scales with kappa, so LCB naturally shifts
+        down to conservative sub-Kelly arms when edge is noisy or negative, and scales up
+        toward full Kelly (1.0) only when realized log-growth is statistically positive.
+        """
+        prior_n = 10.0
+        prior_var = 0.0012
+        n_obs = self.eff_n
+        post_n = prior_n + n_obs
+        post_mean = (n_obs * self.mean_log_ret) / post_n
+        post_var = (prior_n * prior_var + max(0.0, self.m2)) / post_n
+        se = math.sqrt(max(1e-12, post_var / post_n))
+        return float(post_mean - z * se)
+
     def sample_thompson(self, rng: np.random.Generator) -> float:
         """Sample posterior mean from Normal-Inverse-Gamma conjugate prior using decayed eff_n."""
-        prior_n = 8.0
+        prior_n = 10.0
         prior_var = 0.0012
         n_obs = self.eff_n
         post_n = prior_n + n_obs
@@ -85,29 +101,31 @@ class KappaArmState:
             eff_n=eff_n,
             mean_log_ret=float(d.get("mean_log_ret", 0.0)),
             m2=m2,
-            decay=float(d.get("decay", 0.92)),
+            decay=float(d.get("decay", 0.985)),
             equity_curve=[float(x) for x in d.get("equity_curve", [])],
         )
 
 
 class AppetiteBandit:
-    """Chooses live κ each window via Thompson sampling on shadow ledger log returns."""
+    """Chooses live κ each window via LCB on discounted shadow ledger log returns."""
 
     def __init__(self, starting_bankroll: float = 500.0) -> None:
         self.arms: dict[float, KappaArmState] = {
             k: KappaArmState(kappa=k, shadow_equity=starting_bankroll, equity_curve=[starting_bankroll])
             for k in KAPPA_ARMS
         }
-        self.active_kappa: float = 1.25  # full-Kelly+ growth default (no timid 0.25x brake)
+        self.active_kappa: float = 0.35  # balanced sub-Kelly warmup default (no over-Kelly ruin)
 
     def choose_kappa(self, seed: int | None = None) -> float:
-        rng = np.random.default_rng(seed)
+        max_eff = max((arm.eff_n for arm in self.arms.values()), default=0.0)
+        if max_eff < 3.0:
+            return self.active_kappa
         best_k = self.active_kappa
-        best_draw = -float("inf")
+        best_score = -float("inf")
         for k, arm in self.arms.items():
-            draw = arm.sample_thompson(rng)
-            if draw > best_draw:
-                best_draw = draw
+            score = arm.lcb_score(z=1.0)
+            if score > best_score:
+                best_score = score
                 best_k = k
         self.active_kappa = best_k
         return best_k
@@ -130,11 +148,11 @@ class AppetiteBandit:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> AppetiteBandit:
-        # Cleanly upgrade legacy pre-fix 0.25x-locked bandit state to full-Kelly+ arms immediately
+        # Cleanly upgrade legacy v1/v2 (over-Kelly 2.0x-2.5x) state to sub-Kelly LCB arms immediately
         if int(d.get("schema_version", 1)) < BANDIT_SCHEMA_VERSION:
             return cls()
         obj = cls()
-        obj.active_kappa = float(d.get("active_kappa", 1.25))
+        obj.active_kappa = float(d.get("active_kappa", 0.35))
         arms_raw = d.get("arms", {})
         if arms_raw:
             obj.arms = {float(k): KappaArmState.from_dict(v) for k, v in arms_raw.items()}

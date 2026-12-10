@@ -347,40 +347,85 @@ def test_mve_parlay_exclusion_and_bandit_regime_adaptation_and_late_window_clt()
     from quarterline.brain.kernel import settlement_average_probability
     from quarterline.data.universe import is_mve_parlay_market
 
-    # 1. MVE cross-category parlays must be excluded; genuine 15m crypto must pass
+    # 1. MVE cross-category parlays & non-physics KXCRYPTOLEAD tournaments must be excluded; genuine 15m crypto passes
     assert is_mve_parlay_market({"series_ticker": "KXMVECROSSCATEGORY", "ticker": "KXMVECROSSCATEGORY-S2026-ABC"})
+    assert is_mve_parlay_market({"series_ticker": "KXCRYPTOLEAD15M", "ticker": "KXCRYPTOLEAD15M-26DEC10-BTC"})
     assert is_mve_parlay_market({"series_ticker": "KXOTHER", "ticker": "KXOTHER-1", "mve_collection_ticker": "KXMVE-1"})
     assert is_mve_parlay_market({"series_ticker": "KXOTHER", "ticker": "KXOTHER-1", "mve_selected_legs": [{"ticker": "A"}]})
     assert not is_mve_parlay_market({"series_ticker": "KXSOL15M", "ticker": "KXSOL15M-26DEC09-15"})
 
-    # 2. Discounted Thompson Sampling adapts out of legacy pre-fix losing regime (no permanent 0.25x lock)
+    # 2. Sub-Kelly LCB bandit resets legacy over-Kelly (v2) state, drops to <=0.20x on bleed, and climbs on clean gains
     legacy_state = {
-        "active_kappa": 0.25,
+        "schema_version": 2,
+        "active_kappa": 2.0,
         "arms": {
             str(k): {
                 "kappa": k,
-                "shadow_equity": 400.0,
+                "shadow_equity": 1e-12,
                 "n_windows": 200,
-                "mean_log_ret": -0.004 * k,
+                "mean_log_ret": 0.02 * k,
                 "m2": 0.05 * k,
-                "equity_curve": [500.0, 400.0],
+                "equity_curve": [500.0, 1.0],
             }
-            for k in [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+            for k in [0.75, 1.0, 1.25, 1.5, 2.0, 2.5]
         },
     }
     bandit = AppetiteBandit.from_dict(legacy_state)
-    # Legacy schema v1 state cleanly resets to full-Kelly+ arms starting at 1.25x (no 0.25x lock)
-    assert bandit.active_kappa == 1.25
-    assert 0.25 not in bandit.arms
-    assert bandit.arms[1.0].eff_n == 0.0
-    # Feed 15 profitable post-fix windows (+3% at kappa=1.25)
-    for _ in range(15):
-        bandit.update_all_shadows(0.03, live_kappa_used=1.25)
-    assert bandit.arms[1.5].mean_log_ret > bandit.arms[0.75].mean_log_ret
-    chosen = [bandit.choose_kappa(seed=s) for s in range(20)]
-    assert sum(1 for k in chosen if k >= 1.25) >= 14
+    # Legacy schema v2 state cleanly resets to sub-Kelly arms starting at 0.35x (no over-Kelly 2.0x)
+    assert bandit.active_kappa == 0.35
+    assert all(k <= 1.0 for k in bandit.arms)
+    assert bandit.arms[0.35].eff_n == 0.0
+    # Feed 15 noisy/losing windows -> LCB must shift down to conservative sub-Kelly (<= 0.20)
+    for i in range(15):
+        bandit.update_all_shadows(-0.02 if i % 2 == 0 else 0.005, live_kappa_used=0.35)
+    assert bandit.choose_kappa() <= 0.20
 
-    # 3. Late-window 60s average CLT dilution: 5-sigma ITM with 20s left must NOT have phantom >1% reversal odds
+    # Fresh bandit fed 25 consistently profitable windows -> LCB climbs to >= 0.75 (never > 1.0)
+    bandit_win = AppetiteBandit()
+    for _ in range(25):
+        bandit_win.update_all_shadows(0.015, live_kappa_used=0.35)
+    assert bandit_win.choose_kappa() >= 0.75
+    assert bandit_win.choose_kappa() <= 1.0
+
+    # 3. Empirical-Bayes per-series skill shrinkage collapses edge toward p_mkt on persistently losing series
+    losing_desk = SeniorQuantDesk()
+    for i in range(25):
+        outcome = 1 if i % 2 == 0 else 0
+        wrong_p = 0.25 if outcome == 1 else 0.75
+        losing_desk.update_on_settlement(
+            series_ticker="KXZEC15M",
+            pod_probs={pid: wrong_p for pid in POD_IDS},
+            p_mkt=0.50,
+            outcome=outcome,
+        )
+    assert losing_desk._get_series_desk("KXZEC15M").series_skill_multiplier() < 0.1
+    ev_shrunk = losing_desk.evaluate(
+        series_ticker="KXZEC15M",
+        p_model=0.80,
+        p_mkt=0.50,
+        p_ftrl=0.75,
+        n_eff_cal=20.0,
+        seconds_remaining=300.0,
+        microstructure_only=False,
+        proxy_price=50.0,
+        proxy_staleness_s=0.5,
+        imbalance=0.3,
+        flow30=0.3,
+        flow120=0.1,
+        spread=0.02,
+        spread_change=0.0,
+        perp_basis=0.0,
+        perp_ret5=0.0,
+        perp_ret30=0.0,
+        btc_ret5=0.0,
+        btc_ret30=0.0,
+        jump_ratio=0.5,
+        adverse_selection_delta=0.01,
+        coin="ZEC",
+    )
+    assert abs(ev_shrunk.p_desk - 0.50) < 0.03
+
+    # 4. Late-window 60s average CLT dilution: 5-sigma ITM with 20s left must NOT have phantom >1% reversal odds
     out = settlement_average_probability(
         spot_price=3015.0,
         target_k=3000.0,
