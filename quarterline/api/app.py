@@ -163,22 +163,25 @@ async def get_portfolio(
                 )
             ).scalars().all()
             latest_ob = obs[0] if obs else None
-            bid = (
+            raw_bid = (
                 (latest_ob.yes_best_bid if pos["side"] == "yes" else latest_ob.no_best_bid)
                 if latest_ob
-                else 0.0
-            ) or 0.0
+                else None
+            )
             contracts = float(pos["contracts"])
             avg_entry = float(pos["avg_entry"])
             fees = float(pos.get("fees_paid", 0.0))
-            val = contracts * bid
-            cost = contracts * avg_entry + fees
-            upnl = val - cost
-            upnl_pct = (upnl / cost) if cost > 0 else 0.0
             rem_s = 0.0
             if mkt and mkt.close_time:
                 ct = mkt.close_time if mkt.close_time.tzinfo else mkt.close_time.replace(tzinfo=timezone.utc)
                 rem_s = max(0.0, (ct - now).total_seconds())
+            # If bid is missing (e.g. closed market awaiting official Kalshi settlement),
+            # fall back to avg_entry so Portfolio Value never shows a fake $0 dip.
+            bid = float(raw_bid) if (raw_bid is not None and raw_bid > 0) else avg_entry
+            val = contracts * bid
+            cost = contracts * avg_entry + fees
+            upnl = val - cost
+            upnl_pct = (upnl / cost) if cost > 0 else 0.0
             spark = [
                 round((o.yes_best_bid if pos["side"] == "yes" else o.no_best_bid) or 0.0, 4)
                 for o in reversed(obs)
@@ -200,7 +203,9 @@ async def get_portfolio(
                 }
             )
 
-    cash = float(ledger_state.get("cash", settings.starting_bankroll))
+    starting_bankroll = float(ledger_state.get("starting_bankroll", settings.starting_bankroll))
+    cash = float(ledger_state.get("cash", starting_bankroll))
+    combo_cash_delta = float(ledger_state.get("combo_cash_delta", 0.0))
     open_val = sum(p["value"] for p in open_positions)
     realized_singles = float(ledger_state.get("realized_pnl_singles", 0.0))
     realized_combos = float(ledger_state.get("realized_pnl_combos", 0.0))
@@ -208,44 +213,72 @@ async def get_portfolio(
     wins = int(ledger_state.get("wins", 0))
     losses = int(ledger_state.get("losses", 0))
     win_rate = (wins / (wins + losses)) if (wins + losses) > 0 else 0.0
-    kappa = float(brain_state.get("bandit", {}).get("active_kappa", 0.75))
+    kappa = float(brain_state.get("bandit", {}).get("active_kappa", 1.25))
 
-    combos_cost = sum(float(c["contracts"]) * float(c["entry_price"]) for c in ledger_state.get("combos", []))
     combos_val = sum(float(c["contracts"]) * float(c.get("current_exit_value", 0.0)) for c in ledger_state.get("combos", []))
-    equity_singles = (cash - realized_combos + combos_cost) + open_val
-    equity_all = cash + open_val + combos_val
+    # Exact ledger parity: self.cash is strictly singles-only; combos live in combo_cash_delta + combos_val
+    equity_singles = cash + open_val
+    equity_all = cash + combo_cash_delta + open_val + combos_val
 
-    start_ref = float(snaps[0].total_equity_singles) if snaps else settings.starting_bankroll
-    day_change = equity_singles - start_ref
-    day_change_pct = (day_change / start_ref * 100.0) if start_ref > 0 else 0.0
-
-    curve = [
-        {
+    def _clean_snap(s: PortfolioSnapshot) -> dict[str, Any]:
+        eq_s = float(s.total_equity_singles)
+        eq_a = float(s.total_equity_all)
+        open_b = float(s.open_value_bid or 0.0)
+        realized_s = float(s.realized_pnl_singles or 0.0)
+        expected_flat = starting_bankroll + realized_s
+        # Heal legacy pre-d76aa9f zombie-cash snapshots where open_value_bid == 0
+        # but locked cash made equity_singles plummet way below starting_bankroll + realized_pnl.
+        if open_b < 0.01 and abs(eq_s - expected_flat) > 5.0:
+            delta_fix = expected_flat - eq_s
+            eq_s = expected_flat
+            eq_a = eq_a + delta_fix
+        return {
             "ts": (s.ts if s.ts.tzinfo else s.ts.replace(tzinfo=timezone.utc)).isoformat(),
-            "equity_singles": round(s.total_equity_singles, 2),
-            "equity_all": round(s.total_equity_all, 2),
-            "cash": round(s.cash, 2),
+            "equity_singles": round(eq_s, 2),
+            "equity_all": round(eq_a, 2),
+            "cash": round(float(s.cash), 2),
         }
-        for s in snaps
-    ]
+
+    raw_curve = [_clean_snap(s) for s in snaps]
+    # Downsample long ranges smoothly (max 300 points) while always preserving endpoints
+    if len(raw_curve) > 300:
+        step = (len(raw_curve) - 1) / 298.0
+        curve = [raw_curve[0]] + [raw_curve[int(round(i * step))] for i in range(1, 299)] + [raw_curve[-1]]
+    else:
+        curve = raw_curve
+
+    # Always append the live current point so the chart right edge matches Portfolio Value exactly
+    live_pt = {
+        "ts": now.isoformat(),
+        "equity_singles": round(equity_singles, 2),
+        "equity_all": round(equity_all, 2),
+        "cash": round(cash, 2),
+    }
     if not curve:
-        curve = [
-            {
-                "ts": now.isoformat(),
-                "equity_singles": round(equity_singles, 2),
-                "equity_all": round(equity_all, 2),
-                "cash": round(cash, 2),
-            }
-        ]
+        curve = [live_pt]
+    elif curve[-1]["equity_singles"] != live_pt["equity_singles"] or curve[-1]["equity_all"] != live_pt["equity_all"]:
+        curve.append(live_pt)
+
+    start_ref_singles = float(curve[0]["equity_singles"]) if curve else starting_bankroll
+    start_ref_all = float(curve[0]["equity_all"]) if curve else starting_bankroll
+    day_change = equity_singles - start_ref_singles
+    day_change_pct = (day_change / start_ref_singles * 100.0) if start_ref_singles > 0 else 0.0
+    day_change_all = equity_all - start_ref_all
+    day_change_all_pct = (day_change_all / start_ref_all * 100.0) if start_ref_all > 0 else 0.0
 
     return {
-        "starting_bankroll": settings.starting_bankroll,
+        "range_key": range_key,
+        "starting_bankroll": starting_bankroll,
         "cash": round(cash, 2),
+        "cash_all": round(cash + combo_cash_delta, 2),
         "open_positions_value": round(open_val, 2),
+        "open_positions_value_all": round(open_val + combos_val, 2),
         "equity_singles": round(equity_singles, 2),
         "equity_all": round(equity_all, 2),
         "day_change": round(day_change, 2),
         "day_change_pct": round(day_change_pct, 2),
+        "day_change_all": round(day_change_all, 2),
+        "day_change_all_pct": round(day_change_all_pct, 2),
         "realized_pnl_singles": round(realized_singles, 2),
         "realized_pnl_all": round(realized_singles + realized_combos, 2),
         "fees_paid": round(fees_paid, 2),
@@ -849,7 +882,10 @@ async def get_digests() -> dict[str, Any]:
 
 
 @app.get("/api/stream", dependencies=[Depends(verify_auth)])
-async def stream_updates(request: Request) -> StreamingResponse:
+async def stream_updates(
+    request: Request,
+    range_key: str = Query(default="1D", pattern="^(1H|1D|1W|1M|ALL)$"),
+) -> StreamingResponse:
     """Server-Sent Events (SSE) real-time push stream for live portfolio & markets."""
 
     async def event_gen():
@@ -857,7 +893,7 @@ async def stream_updates(request: Request) -> StreamingResponse:
             if await request.is_disconnected():
                 break
             try:
-                port = await get_portfolio("1D")
+                port = await get_portfolio(range_key)
                 mkts = await list_markets_api("next_to_close")
                 payload = json.dumps({"portfolio": port, "markets": mkts["markets"][:20]})
                 yield f"data: {payload}\n\n"

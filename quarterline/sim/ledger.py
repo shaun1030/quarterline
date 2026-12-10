@@ -257,21 +257,27 @@ class PaperLedger:
         for key, pos in self.positions.items():
             ob = books.get(pos.ticker)
             if ob is None:
-                val = 0.0
-                eff_bid = 0.0
+                # Market is closed/awaiting settlement or not yet polled: mark at cost basis
+                # instead of $0.00 so equity snapshots never show fake vertical drops.
+                eff_bid = pos.avg_entry
+                val = pos.contracts * eff_bid
             else:
                 levels = ob.yes_bids if pos.side == "yes" else ob.no_bids
-                rem = pos.contracts
-                val = 0.0
-                for p, q in levels:
-                    take = min(rem, q)
-                    if take <= 0:
-                        break
-                    val += take * p
-                    rem -= take
-                    if rem <= 1e-9:
-                        break
-                eff_bid = (val / pos.contracts) if pos.contracts > 0 else 0.0
+                if not levels:
+                    eff_bid = pos.avg_entry
+                    val = pos.contracts * eff_bid
+                else:
+                    rem = pos.contracts
+                    val = 0.0
+                    for p, q in levels:
+                        take = min(rem, q)
+                        if take <= 0:
+                            break
+                        val += take * p
+                        rem -= take
+                        if rem <= 1e-9:
+                            break
+                    eff_bid = (val / pos.contracts) if pos.contracts > 0 else 0.0
             cost_basis = pos.contracts * pos.avg_entry + pos.fees_paid
             upnl = val - cost_basis
             total_val += val

@@ -145,7 +145,7 @@ export default function App() {
     loadInitial();
 
     try {
-      es = new EventSource("/api/stream");
+      es = new EventSource(`/api/stream?range_key=${rangeKey}`);
       es.onopen = () => setLiveConnected(true);
       es.onmessage = (ev) => {
         try {
@@ -157,9 +157,7 @@ export default function App() {
               setTimeout(() => setFlashClass(""), 700);
             }
             prevEquityRef.current = nextEq;
-            setPortfolio((prev: any) =>
-              rangeKey === "1D" ? parsed.portfolio : { ...parsed.portfolio, equity_curve: prev?.equity_curve || parsed.portfolio.equity_curve }
-            );
+            setPortfolio(parsed.portfolio);
           }
           if (parsed.markets) setMarkets(parsed.markets);
         } catch {}
@@ -537,7 +535,26 @@ export default function App() {
           )}
 
           {/* PORTFOLIO HOME */}
-          {!selectedTicker && tab === "portfolio" && portfolio && (
+          {!selectedTicker && tab === "portfolio" && portfolio && (() => {
+            const curveKey = includeCombos ? "equity_all" : "equity_singles";
+            const curveData: any[] = portfolio.equity_curve || [];
+            const startVal = curveData.length > 0 ? Number(curveData[0][curveKey]) : Number(portfolio.starting_bankroll ?? 500);
+            const rangeChange = displayedEquity - startVal;
+            const rangeChangePct = startVal > 0 ? (rangeChange / startVal) * 100 : 0;
+            const isUp = rangeChange >= 0;
+            const strokeColor = isUp ? "#00C853" : "#FF5252";
+            const displayedCash = includeCombos ? (portfolio.cash_all ?? portfolio.cash) : portfolio.cash;
+            const displayedOpen = includeCombos ? (portfolio.open_positions_value_all ?? portfolio.open_positions_value) : portfolio.open_positions_value;
+
+            const fmtAxisTime = (iso: string) => {
+              const d = new Date(iso);
+              if (Number.isNaN(d.getTime())) return "";
+              return rangeKey === "1H" || rangeKey === "1D"
+                ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+                : d.toLocaleDateString([], { month: "short", day: "numeric" });
+            };
+
+            return (
             <div className="space-y-5">
               <div className={`rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-5 ${flashClass}`}>
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -546,8 +563,8 @@ export default function App() {
                     <div className="text-4xl font-extrabold tracking-tight tabular-nums mt-1">
                       {fmtUsd(displayedEquity)}
                     </div>
-                    <div className={`text-sm font-semibold tabular-nums mt-1 ${portfolio.day_change >= 0 ? "text-emerald-500" : "text-red-500"}`}>
-                      {fmtUsd(portfolio.day_change, true)} ({portfolio.day_change_pct >= 0 ? "+" : ""}{portfolio.day_change_pct.toFixed(2)}%) {rangeKey}
+                    <div className={`text-sm font-semibold tabular-nums mt-1 ${isUp ? "text-emerald-500" : "text-red-500"}`}>
+                      {fmtUsd(rangeChange, true)} ({rangeChangePct >= 0 ? "+" : ""}{rangeChangePct.toFixed(2)}%) {rangeKey}
                     </div>
                   </div>
                   <div className="flex items-center gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-xs">
@@ -566,24 +583,54 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="h-56 mt-4">
+                <div className="h-60 mt-4">
                   <ResponsiveContainer width="100%" height="100%">
-                    <AreaChart data={portfolio.equity_curve}>
+                    <AreaChart data={curveData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
                       <defs>
                         <linearGradient id="eqGrad" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="5%" stopColor="#00C853" stopOpacity={0.35} />
-                          <stop offset="95%" stopColor="#00C853" stopOpacity={0} />
+                          <stop offset="5%" stopColor={strokeColor} stopOpacity={0.32} />
+                          <stop offset="95%" stopColor={strokeColor} stopOpacity={0} />
                         </linearGradient>
                       </defs>
-                      <XAxis dataKey="ts" hide />
-                      <YAxis domain={["auto", "auto"]} hide />
-                      <Tooltip formatter={(v: any) => fmtUsd(Number(v))} />
+                      <XAxis
+                        dataKey="ts"
+                        tickFormatter={fmtAxisTime}
+                        minTickGap={48}
+                        stroke="#71717a"
+                        fontSize={11}
+                        tickLine={false}
+                        axisLine={false}
+                      />
+                      <YAxis
+                        domain={["dataMin - 5", "dataMax + 5"]}
+                        tickFormatter={(v) => `$${Math.round(Number(v))}`}
+                        width={48}
+                        stroke="#71717a"
+                        fontSize={11}
+                        tickLine={false}
+                        axisLine={false}
+                      />
+                      <ReferenceLine y={startVal} stroke="#52525b" strokeDasharray="3 3" />
+                      <Tooltip
+                        contentStyle={{
+                          backgroundColor: "#18181b",
+                          borderColor: "#27272a",
+                          borderRadius: "12px",
+                          fontSize: "12px",
+                        }}
+                        labelFormatter={(iso) => {
+                          const d = new Date(String(iso));
+                          return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+                        }}
+                        formatter={(v: any) => [fmtUsd(Number(v)), includeCombos ? "Equity (All)" : "Portfolio Value"]}
+                      />
                       <Area
                         type="monotone"
-                        dataKey={includeCombos ? "equity_all" : "equity_singles"}
-                        stroke="#00C853"
+                        dataKey={curveKey}
+                        stroke={strokeColor}
                         strokeWidth={2.2}
                         fill="url(#eqGrad)"
+                        isAnimationActive={false}
                       />
                     </AreaChart>
                   </ResponsiveContainer>
@@ -607,8 +654,8 @@ export default function App() {
               {/* Metric Cards */}
               <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 tabular-nums">
                 {[
-                  { label: "Cash", val: fmtUsd(portfolio.cash) },
-                  { label: "Open (at Bid)", val: fmtUsd(portfolio.open_positions_value) },
+                  { label: "Cash", val: fmtUsd(displayedCash) },
+                  { label: "Open (at Bid)", val: fmtUsd(displayedOpen) },
                   { label: "Realized P&L", val: fmtUsd(includeCombos ? portfolio.realized_pnl_all : portfolio.realized_pnl_singles, true) },
                   { label: "Fees Paid", val: fmtUsd(portfolio.fees_paid) },
                   { label: "Win Rate", val: `${portfolio.win_rate}% (${portfolio.wins}W/${portfolio.losses}L)` },
@@ -660,7 +707,8 @@ export default function App() {
                 )}
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {/* MARKETS BROWSER */}
           {!selectedTicker && tab === "markets" && (
