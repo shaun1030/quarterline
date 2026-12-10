@@ -369,15 +369,16 @@ def test_mve_parlay_exclusion_and_bandit_regime_adaptation_and_late_window_clt()
         },
     }
     bandit = AppetiteBandit.from_dict(legacy_state)
-    # Migrated eff_n must be capped so 200 stale pre-fix windows don't freeze kappa forever
-    assert bandit.arms[1.0].eff_n <= 6.0
-    # Feed 15 profitable post-fix windows (+1.5% at kappa=0.25 -> +6% unit return)
+    # Legacy schema v1 state cleanly resets to full-Kelly+ arms starting at 1.25x (no 0.25x lock)
+    assert bandit.active_kappa == 1.25
+    assert 0.25 not in bandit.arms
+    assert bandit.arms[1.0].eff_n == 0.0
+    # Feed 15 profitable post-fix windows (+3% at kappa=1.25)
     for _ in range(15):
-        bandit.update_all_shadows(0.015, live_kappa_used=0.25)
-    # Posterior mean of higher arms must now exceed 0.25x arm
-    assert bandit.arms[1.0].mean_log_ret > bandit.arms[0.25].mean_log_ret
+        bandit.update_all_shadows(0.03, live_kappa_used=1.25)
+    assert bandit.arms[1.5].mean_log_ret > bandit.arms[0.75].mean_log_ret
     chosen = [bandit.choose_kappa(seed=s) for s in range(20)]
-    assert sum(1 for k in chosen if k > 0.25) >= 15
+    assert sum(1 for k in chosen if k >= 1.25) >= 14
 
     # 3. Late-window 60s average CLT dilution: 5-sigma ITM with 20s left must NOT have phantom >1% reversal odds
     out = settlement_average_probability(

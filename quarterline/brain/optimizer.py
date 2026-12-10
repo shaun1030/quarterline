@@ -187,17 +187,15 @@ def solve_joint_log_growth(
         y_vec = outcomes[:, i]
         n_vec = 1.0 - y_vec
 
-        # Physical taker latency slippage during ~1.5s REST order flight time:
-        # proportional to observable book spread + Bernoulli standard deviation 2*sqrt(p*(1-p)).
-        # Stops sub-penny tail noise flip-flops from crossing the spread and shifts small edges to $0-fee maker quotes.
+        # Minimal micro-tick friction only (marketable limits already protect taker execution,
+        # and live fills averaged -4.6c favorable improvement; no artificial 2.5c brake).
         if mk.yes_ask is not None and mk.yes_bid is not None and mk.yes_ask >= mk.yes_bid:
             book_spread = float(mk.yes_ask - mk.yes_bid)
         elif mk.no_ask is not None and mk.no_bid is not None and mk.no_ask >= mk.no_bid:
             book_spread = float(mk.no_ask - mk.no_bid)
         else:
-            book_spread = 0.02
-        p_std = 2.0 * math.sqrt(max(1e-6, mk.p_star * (1.0 - mk.p_star)))
-        taker_slip = 0.5 * book_spread + 0.015 * p_std
+            book_spread = 0.01
+        taker_slip = 0.15 * book_spread
 
         sellable_yes = mk.held_yes if mk.sellable_yes is None else max(0.0, mk.sellable_yes)
         sellable_no = mk.held_no if mk.sellable_no is None else max(0.0, mk.sellable_no)

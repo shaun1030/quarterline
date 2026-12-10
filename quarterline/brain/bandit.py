@@ -8,7 +8,8 @@ from typing import Any
 
 import numpy as np
 
-KAPPA_ARMS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+KAPPA_ARMS = [0.75, 1.0, 1.25, 1.5, 2.0, 2.5]
+BANDIT_SCHEMA_VERSION = 2
 
 
 @dataclass
@@ -19,7 +20,7 @@ class KappaArmState:
     eff_n: float = 0.0  # exponentially decayed effective sample count (Discounted Thompson Sampling)
     mean_log_ret: float = 0.0
     m2: float = 0.0  # exponentially weighted sum of squared deviations
-    decay: float = 0.94  # ~16.7-window (~4h) effective memory so regime shifts adapt naturally
+    decay: float = 0.92  # ~12.5-window (~3h) effective memory so regime shifts adapt quickly
     equity_curve: list[float] = field(default_factory=list)
 
     def record_window_return(self, log_return: float) -> None:
@@ -43,8 +44,8 @@ class KappaArmState:
 
     def sample_thompson(self, rng: np.random.Generator) -> float:
         """Sample posterior mean from Normal-Inverse-Gamma conjugate prior using decayed eff_n."""
-        prior_n = 12.0
-        prior_var = 0.0010
+        prior_n = 8.0
+        prior_var = 0.0012
         n_obs = self.eff_n
         post_n = prior_n + n_obs
         post_mean = (n_obs * self.mean_log_ret) / post_n
@@ -74,9 +75,7 @@ class KappaArmState:
             eff_n = float(d["eff_n"])
             m2 = raw_m2
         else:
-            # Smooth migration from pre-discounting cumulative Welford state: cap stale regime
-            # weight to 6.0 so fresh profitable post-fix windows lift kappa off 0.25x naturally.
-            eff_n = min(float(n_win), 6.0)
+            eff_n = min(float(n_win), 4.0)
             scale = (eff_n / float(n_win)) if n_win > 0 else 1.0
             m2 = raw_m2 * scale
         return cls(
@@ -86,7 +85,7 @@ class KappaArmState:
             eff_n=eff_n,
             mean_log_ret=float(d.get("mean_log_ret", 0.0)),
             m2=m2,
-            decay=float(d.get("decay", 0.94)),
+            decay=float(d.get("decay", 0.92)),
             equity_curve=[float(x) for x in d.get("equity_curve", [])],
         )
 
@@ -99,7 +98,7 @@ class AppetiteBandit:
             k: KappaArmState(kappa=k, shadow_equity=starting_bankroll, equity_curve=[starting_bankroll])
             for k in KAPPA_ARMS
         }
-        self.active_kappa: float = 0.75  # sensible starting arm before first window settles
+        self.active_kappa: float = 1.25  # full-Kelly+ growth default (no timid 0.25x brake)
 
     def choose_kappa(self, seed: int | None = None) -> float:
         rng = np.random.default_rng(seed)
@@ -115,7 +114,6 @@ class AppetiteBandit:
 
     def update_all_shadows(self, base_unit_window_return: float, live_kappa_used: float) -> None:
         """Update all parallel κ shadow ledgers from a settled window's return."""
-        # Convert live window return back to unit-appetite (κ=1) return and evaluate each shadow arm
         if live_kappa_used <= 1e-6:
             return
         unit_simple_ret = (math.exp(base_unit_window_return) - 1.0) / live_kappa_used
@@ -125,14 +123,18 @@ class AppetiteBandit:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "schema_version": BANDIT_SCHEMA_VERSION,
             "active_kappa": self.active_kappa,
             "arms": {str(k): v.to_dict() for k, v in self.arms.items()},
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> AppetiteBandit:
+        # Cleanly upgrade legacy pre-fix 0.25x-locked bandit state to full-Kelly+ arms immediately
+        if int(d.get("schema_version", 1)) < BANDIT_SCHEMA_VERSION:
+            return cls()
         obj = cls()
-        obj.active_kappa = float(d.get("active_kappa", 0.75))
+        obj.active_kappa = float(d.get("active_kappa", 1.25))
         arms_raw = d.get("arms", {})
         if arms_raw:
             obj.arms = {float(k): KappaArmState.from_dict(v) for k, v in arms_raw.items()}

@@ -14,7 +14,7 @@ class ConfidencePosterior:
     New series start with small n_eff, naturally widening posterior uncertainty.
     """
 
-    def __init__(self, series_family: str, *, base_n_eff: float = 8.0, max_n_eff: float = 200.0) -> None:
+    def __init__(self, series_family: str, *, base_n_eff: float = 40.0, max_n_eff: float = 250.0) -> None:
         self.series_family = series_family
         self.base_n_eff = base_n_eff
         self.max_n_eff = max_n_eff
@@ -49,20 +49,19 @@ class ConfidencePosterior:
 
     def expected_calibration_error(self) -> float:
         if not self.history:
-            return 0.15  # conservative prior ECE before any settled windows
+            return 0.08
         buckets = self.calibration_buckets(10)
         n = len(self.history)
         return sum((int(b["count"]) / n) * float(b["abs_err"]) for b in buckets)
 
     @property
     def n_eff(self) -> float:
-        """Effective sample size growing with settled count and shrinking with calibration error."""
+        """Effective sample size growing with settled count and scaling smoothly with calibration."""
         n = len(self.history)
         if n == 0:
             return self.base_n_eff
         ece = self.expected_calibration_error()
-        # High calibration quality (low ECE) lets n_eff grow smoothly up to max_n_eff
-        quality_factor = 1.0 / (1.0 + (ece / 0.03) ** 2)
+        quality_factor = 1.0 / (1.0 + (ece / 0.06) ** 2)
         raw = self.base_n_eff + n * quality_factor
         return float(max(self.base_n_eff, min(self.max_n_eff, raw)))
 
@@ -83,8 +82,8 @@ class ConfidencePosterior:
     def from_dict(cls, d: dict[str, Any]) -> ConfidencePosterior:
         obj = cls(
             series_family=str(d["series_family"]),
-            base_n_eff=float(d.get("base_n_eff", 8.0)),
-            max_n_eff=float(d.get("max_n_eff", 200.0)),
+            base_n_eff=max(40.0, float(d.get("base_n_eff", 40.0))),
+            max_n_eff=max(250.0, float(d.get("max_n_eff", 250.0))),
         )
         for p, y in d.get("history", []):
             obj.history.append((float(p), int(y)))
