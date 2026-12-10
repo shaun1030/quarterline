@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 import sys
 import urllib.error
 import urllib.request
@@ -16,6 +17,15 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def _ssl_context() -> ssl.SSLContext:
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
 def _load_env_file(path: Path) -> None:
     if not path.exists():
         return
@@ -24,15 +34,28 @@ def _load_env_file(path: Path) -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+        cleaned = v.strip().strip("\"'‘’“”")
+        os.environ.setdefault(k.strip(), cleaned)
 
 
-def _get_json(base_url: str, endpoint: str, password: str) -> Any:
-    url = f"{base_url.rstrip('/')}{endpoint}"
+def _login_token(base_url: str, password: str, ctx: ssl.SSLContext) -> str:
+    if not password:
+        return ""
+    url = f"{base_url.rstrip('/')}/api/auth/login"
+    body = json.dumps({"password": password}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=20, context=ctx) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+        return str(payload.get("token", ""))
+
+
+def _get_json(base_url: str, endpoint: str, token: str, password: str, ctx: ssl.SSLContext) -> Any:
+    sep = "&" if "?" in endpoint else "?"
+    url = f"{base_url.rstrip('/')}{endpoint}" + (f"{sep}token={token}" if token else "")
     req = urllib.request.Request(url)
-    if password:
+    if not token and password:
         req.add_header("X-Dashboard-Password", password)
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=20, context=ctx) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -74,11 +97,18 @@ def main() -> int:
         "activity": "/api/activity?limit=50",
     }
 
+    ctx = _ssl_context()
     data: dict[str, Any] = {}
     errors: dict[str, str] = {}
+    token = ""
+    try:
+        token = _login_token(base_url, password, ctx)
+    except Exception as exc:
+        errors["login"] = str(exc)
+
     for key, ep in endpoints.items():
         try:
-            data[key] = _get_json(base_url, ep, password)
+            data[key] = _get_json(base_url, ep, token, password, ctx)
         except urllib.error.HTTPError as exc:
             errors[key] = f"HTTP {exc.code}: {exc.reason}"
         except Exception as exc:
