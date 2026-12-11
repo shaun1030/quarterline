@@ -16,11 +16,14 @@ from sqlalchemy import select
 
 from quarterline.brain.engine import MarketSnapshotContext, QuarterlineBrain
 from quarterline.config import settings
+from quarterline.data.financials_feed import FinancialsIndexFeed
 from quarterline.data.kalshi_client import KalshiPublicClient
 from quarterline.data.perp_feed import PerpLeadLagFeed
 from quarterline.data.proxy_index import ProxyIndexFeed
 from quarterline.data.recorder import MarketRecorder
+from quarterline.data.sports_feed import SportsConsensusFeed
 from quarterline.data.universe import is_mve_parlay_market
+from quarterline.data.weather_feed import WeatherEnsembleFeed
 from quarterline.db.models import (
     AnomalyLog,
     BotState,
@@ -49,6 +52,9 @@ class QuarterlineBot:
         self.kalshi = KalshiPublicClient()
         self.proxy_feed = ProxyIndexFeed()
         self.perp_feed = PerpLeadLagFeed()
+        self.weather_feed = WeatherEnsembleFeed()
+        self.financials_feed = FinancialsIndexFeed()
+        self.sports_feed = SportsConsensusFeed()
         self.recorder = MarketRecorder(self.kalshi, self.proxy_feed, self.perp_feed)
         self.ledger = PaperLedger(starting_bankroll=settings.starting_bankroll)
         self.sim = PaperExchangeSimulator(self.ledger, latency_seconds=settings.sim_latency_seconds)
@@ -230,6 +236,15 @@ class QuarterlineBot:
         # 1. Refresh universe every 10 minutes
         await self.recorder.refresh_universe()
 
+        # 1b. Refresh external free data feeds for active multi-category series (each feed is internally TTL-cached)
+        for ds in list(self.recorder.series.values()):
+            if ds.model_mode == "weather_ensemble" and ds.underlying:
+                await self.weather_feed.refresh_city(ds.underlying)
+            elif ds.model_mode == "horizon_kernel" and ds.underlying in ("SPX", "INX", "NDX", "NASDAQ100"):
+                await self.financials_feed.refresh_index(ds.underlying)
+            elif ds.model_mode == "sports_consensus" and ds.underlying:
+                await self.sports_feed.refresh_league(ds.underlying)
+
         # 2. Update brain vol mixers from latest spot proxy ticks (fallback to Hyperliquid perp for coins without USD spot)
         seen_coins: set[str] = set()
         for coin, price in list(self.proxy_feed.latest_price.items()):
@@ -371,38 +386,69 @@ class QuarterlineBot:
                 ob = self.recorder.latest_books.get(tkr)
                 if ob is None:
                     continue
-                # Strict orderbook freshness gate: never trade a stale cached book against <100ms WebSocket spot
-                ob_age_s = (now - ob.ts).total_seconds()
-                if ob_age_s > 6.0:
-                    continue
                 ds = self.recorder.series.get(m["series_ticker"])
                 coin = ds.underlying if ds else None
+                mode = ds.model_mode if ds else "microstructure_only"
                 ct: datetime = m["close_time"]
                 rem = (ct - now).total_seconds()
                 if rem <= 1.0:
+                    continue
+                # Horizon-aware orderbook freshness gate: strict 6s for fast 15m books, 45s for 30s-polled daily markets
+                ob_age_s = (now - ob.ts).total_seconds()
+                max_ob_age = 6.0 if rem <= 900.0 else 45.0
+                if ob_age_s > max_ob_age:
                     continue
                 self._window_start_equity.setdefault(
                     tkr, self.ledger.equity_summary(self.recorder.latest_books)["total_equity_singles"]
                 )
                 obs_avg = None
-                if coin and rem <= 60.0:
+                if coin and mode == "settlement_kernel" and rem <= 60.0:
                     obs_avg, _ = self.proxy_feed.get_window_average(coin, ct.timestamp() - 60.0, now.timestamp())
 
-                px_price = self.proxy_feed.latest_price.get(coin) if coin else None
-                px_stale = self.proxy_feed.get_staleness(coin) if coin else 0.0
-                if px_price is None and coin and coin in self.perp_feed.latest_price:
-                    px_price = self.perp_feed.latest_price[coin]
-                    px_stale = max(0.0, time.time() - self.perp_feed.latest_ts.get(coin, time.time()))
+                px_price = None
+                px_stale = 0.0
+                ext_p: float | None = None
+                ext_n_eff: float | None = None
+                ext_sigma: float | None = None
+
+                if mode == "weather_ensemble":
+                    w_est = self.weather_feed.estimate_market(
+                        ticker=tkr,
+                        series_ticker=m["series_ticker"],
+                        strike_type=m.get("strike_type", "between"),
+                        floor_strike=m.get("floor_strike"),
+                        cap_strike=m.get("cap_strike"),
+                    )
+                    if w_est is not None:
+                        ext_p = w_est.p_model
+                        ext_n_eff = w_est.n_eff
+                        px_price = w_est.ens_mean
+                elif mode == "sports_consensus":
+                    sp_est = self.sports_feed.estimate_market(tkr, m["series_ticker"])
+                    if sp_est is not None:
+                        ext_p, ext_n_eff, _ = sp_est
+                elif mode == "horizon_kernel" and coin in ("SPX", "INX", "NDX", "NASDAQ100"):
+                    iq = self.financials_feed.get_quote(coin)
+                    if iq is not None:
+                        px_price = iq.price
+                        ext_sigma = iq.sigma_per_sqrt_s
+                        px_stale = max(0.0, time.time() - iq.updated_ts)
+                else:
+                    px_price = self.proxy_feed.latest_price.get(coin) if coin else None
+                    px_stale = self.proxy_feed.get_staleness(coin) if coin else 0.0
+                    if px_price is None and coin and coin in self.perp_feed.latest_price:
+                        px_price = self.perp_feed.latest_price[coin]
+                        px_stale = max(0.0, time.time() - self.perp_feed.latest_ts.get(coin, time.time()))
 
                 contexts.append(
                     MarketSnapshotContext(
                         ticker=tkr,
                         series_ticker=m["series_ticker"],
                         coin=coin,
-                        model_mode=ds.model_mode if ds else "microstructure_only",
+                        model_mode=mode,
                         open_time=m["open_time"],
                         close_time=ct,
-                        target_k=m["floor_strike"],
+                        target_k=m.get("floor_strike"),
                         fee_type=ds.fee_type if ds else "quadratic",
                         fee_multiplier=ds.fee_multiplier if ds else 1.0,
                         maker_multiplier=ds.maker_multiplier if ds else 0.0,
@@ -416,6 +462,12 @@ class QuarterlineBot:
                         perp_ret30=self.perp_feed.get_recent_return(coin, 30.0) if coin else 0.0,
                         btc_ret5=self.proxy_feed.get_recent_return("BTC", 5.0),
                         btc_ret30=self.proxy_feed.get_recent_return("BTC", 30.0),
+                        event_ticker=m.get("event_ticker", ""),
+                        cap_strike=m.get("cap_strike"),
+                        strike_type=m.get("strike_type", "greater_or_equal"),
+                        external_p_model=ext_p,
+                        external_n_eff=ext_n_eff,
+                        external_sigma=ext_sigma,
                     )
                 )
 
@@ -629,6 +681,9 @@ class QuarterlineBot:
         await self.kalshi.start()
         await self.proxy_feed.start()
         await self.perp_feed.start()
+        await self.weather_feed.start()
+        await self.financials_feed.start()
+        await self.sports_feed.start()
         # Immediately discover active markets and settle any zombie positions left over from prior restarts
         try:
             await self.recorder.refresh_universe(force=True)
@@ -661,6 +716,9 @@ class QuarterlineBot:
                 await asyncio.sleep(max(0.15, 0.5 - dt))
         finally:
             await self.save_persisted_state()
+            await self.sports_feed.close()
+            await self.financials_feed.close()
+            await self.weather_feed.close()
             await self.perp_feed.stop()
             await self.proxy_feed.stop()
             await self.kalshi.close()

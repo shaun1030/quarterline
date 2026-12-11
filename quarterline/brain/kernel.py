@@ -108,3 +108,57 @@ def settlement_average_probability(
     p = float(stats.t.sf(z, df=df_avg))
     p = max(1e-5, min(1.0 - 1e-5, p))
     return KernelOutput(p_model=p, mean_target_space=mean_a, std_target_space=std_a, nu=df_avg, in_averaging_window=True)
+
+
+def horizon_bracket_probability(
+    *,
+    spot_price: float,
+    floor_strike: float | None,
+    cap_strike: float | None,
+    strike_type: str,
+    seconds_remaining: float,
+    sigma_per_sqrt_s: float,
+    mu_per_s: float = 0.0,
+    nu: float = 8.0,
+) -> KernelOutput:
+    """Compute fair probability for hourly/daily Crypto or Equity Index bracket/threshold markets.
+
+    Supports Kalshi's `between` [floor, cap], `greater` / `greater_or_equal` (>= floor),
+    and `less` / `less_or_equal` (<= cap) using Student-t log-price diffusion over horizon R.
+    """
+    r = max(1.0, float(seconds_remaining))
+    sig = max(1e-7, float(sigma_per_sqrt_s))
+    df = max(2.5, float(nu))
+    t_scale = math.sqrt((df - 2.0) / df)
+
+    if spot_price <= 0:
+        return KernelOutput(0.5, 0.0, 1.0, df, False)
+
+    # Log-price terminal distribution: ln(S_T) ~ mean m, std s
+    # Ito convexity adjustment -0.5 * sig^2 * r keeps E[S_T] = S_0 * exp(mu * r)
+    s = sig * math.sqrt(r)
+    m = math.log(spot_price) + (mu_per_s - 0.5 * sig * sig) * r
+
+    def _cdf(level: float) -> float:
+        if level <= 0:
+            return 0.0
+        z = (math.log(level) - m) / max(1e-12, s * t_scale)
+        return float(stats.t.cdf(z, df=df))
+
+    st = (strike_type or "greater_or_equal").lower()
+    if st == "between" and floor_strike is not None and cap_strike is not None and cap_strike > floor_strike:
+        p = _cdf(cap_strike) - _cdf(floor_strike)
+    elif st in ("less", "less_or_equal") and cap_strike is not None:
+        p = _cdf(cap_strike)
+    elif st in ("less", "less_or_equal") and floor_strike is not None:
+        p = _cdf(floor_strike)
+    elif floor_strike is not None:
+        p = 1.0 - _cdf(floor_strike)
+    elif cap_strike is not None:
+        p = _cdf(cap_strike)
+    else:
+        p = 0.5
+
+    p = max(1e-4, min(1.0 - 1e-4, p))
+    return KernelOutput(p_model=p, mean_target_space=m, std_target_space=s, nu=df, in_averaging_window=False)
+

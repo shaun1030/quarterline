@@ -17,7 +17,7 @@ from quarterline.config import settings
 from quarterline.data.kalshi_client import KalshiPublicClient, ParsedOrderbook
 from quarterline.data.perp_feed import PerpLeadLagFeed
 from quarterline.data.proxy_index import ProxyIndexFeed
-from quarterline.data.universe import DiscoveredSeries, discover_15m_universe
+from quarterline.data.universe import DiscoveredSeries, discover_multicategory_universe
 from quarterline.db.models import (
     MarketRecord,
     OrderbookSnapshot,
@@ -61,11 +61,21 @@ class MarketRecorder:
         if not force and (now - self._last_discovery_ts) < settings.discovery_interval_seconds:
             return
         self._last_discovery_ts = now
-        series_map, markets = await discover_15m_universe(self.kalshi)
+        series_map, markets = await discover_multicategory_universe(
+            self.kalshi,
+            enable_15m_crypto=settings.enable_15m_crypto,
+            enable_weather=settings.enable_weather,
+            enable_crypto_daily=settings.enable_crypto_daily,
+            enable_financials=settings.enable_financials,
+            enable_sports=settings.enable_sports,
+            max_horizon_hours=settings.max_horizon_hours,
+            max_active_markets=settings.max_active_markets,
+        )
         self.series.update(series_map)
 
+        _crypto_coins = {"BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "AVAX", "LINK", "LTC", "SUI"}
         for ds in series_map.values():
-            if ds.underlying:
+            if ds.underlying and ds.underlying.upper() in _crypto_coins:
                 self.proxy_feed.add_coin(ds.underlying)
                 self.perp_feed.add_coin(ds.underlying)
 
@@ -136,11 +146,12 @@ class MarketRecorder:
                 self._pending_settlement[tkr] = m
                 self.active_markets.pop(tkr, None)
                 continue
-            interval = (
-                settings.poll_interval_late_seconds
-                if rem <= settings.late_window_threshold_seconds
-                else settings.poll_interval_early_seconds
-            )
+            if rem <= settings.late_window_threshold_seconds:
+                interval = settings.poll_interval_late_seconds
+            elif rem <= settings.long_window_threshold_seconds:
+                interval = settings.poll_interval_early_seconds
+            else:
+                interval = settings.poll_interval_long_seconds
             if (now_mono - self._last_poll_ts.get(tkr, 0.0)) >= interval:
                 due_tickers.append(tkr)
                 self._last_poll_ts[tkr] = now_mono

@@ -50,6 +50,17 @@ class MarketInput:
     maker_sell_no_price: float | None = None
     maker_sell_no_fill_prob: float = 0.0
     adverse_selection_delta: float = 0.015
+    seconds_remaining: float = 900.0
+
+
+def horizon_velocity_multiplier(seconds_remaining: float) -> float:
+    """Continuous time-adjusted Kelly multiplier for capital velocity (zero hardcoded limits).
+
+    Markets settling within 24 hours receive full weight (1.0); longer lockups smoothly scale
+    down as 1 / sqrt(days_remaining) so short-horizon compounding edges are never crowded out.
+    """
+    days = max(1.0, float(seconds_remaining) / 86400.0)
+    return 1.0 / math.sqrt(days)
 
 
 @dataclass
@@ -69,6 +80,7 @@ class CandidateAction:
     fee_multiplier: float = 1.0
     estimated: bool = False
     legs: list[dict[str, str]] = field(default_factory=list)
+    seconds_remaining: float = 900.0
 
 
 @dataclass
@@ -241,6 +253,7 @@ def solve_joint_log_growth(
                         payoff_vec=y_vec - cost_u - taker_slip,
                         fee_type=mk.fee_type,
                         fee_multiplier=mk.fee_multiplier,
+                        seconds_remaining=mk.seconds_remaining,
                     )
                 )
 
@@ -265,6 +278,7 @@ def solve_joint_log_growth(
                         payoff_vec=n_vec - cost_u - taker_slip,
                         fee_type=mk.fee_type,
                         fee_multiplier=mk.fee_multiplier,
+                        seconds_remaining=mk.seconds_remaining,
                     )
                 )
 
@@ -338,6 +352,7 @@ def solve_joint_log_growth(
                     max_qty=max_q,
                     cash_per_unit=cost_u,
                     payoff_vec=payoff_if_filled,
+                    seconds_remaining=mk.seconds_remaining,
                 )
             )
 
@@ -361,6 +376,7 @@ def solve_joint_log_growth(
                     max_qty=max_q,
                     cash_per_unit=cost_u,
                     payoff_vec=payoff_if_filled,
+                    seconds_remaining=mk.seconds_remaining,
                 )
             )
 
@@ -478,11 +494,16 @@ def solve_joint_log_growth(
     )
 
     x_opt = np.maximum(0.0, res.x) if res.success or (-res.fun > base_obj) else x0
-    # Apply Appetite Bandit multiplier κ ONLY to risk-adding buys; never throttle early cash-outs (sells)!
+    # Apply Appetite Bandit multiplier κ and Time-Adjusted Kelly velocity factor ONLY to risk-adding buys;
+    # never throttle early cash-outs (sells)!
     k_mult = float(max(0.05, kappa))
     x_scaled = np.empty_like(x_opt)
     for i, a in enumerate(active_actions):
-        q_i = x_opt[i] if a.action == "sell" else (x_opt[i] * k_mult)
+        if a.action == "sell":
+            q_i = x_opt[i]
+        else:
+            v_mult = horizon_velocity_multiplier(a.seconds_remaining)
+            q_i = x_opt[i] * k_mult * v_mult
         x_scaled[i] = min(q_i, a.max_qty)
     total_buy_cash = float(np.dot(cash_costs, x_scaled))
     if total_buy_cash > cash * 0.999 and total_buy_cash > 0:

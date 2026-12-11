@@ -16,16 +16,20 @@ from quarterline.brain.combos import ComboEstimator
 from quarterline.brain.desk import DeskEvaluation, SeniorQuantDesk
 from quarterline.brain.features import MarketFeatures, extract_market_features
 from quarterline.brain.governance import ModelGovernance
-from quarterline.brain.kernel import settlement_average_probability
+from quarterline.brain.kernel import horizon_bracket_probability, settlement_average_probability
 from quarterline.brain.maker_model import MakerExecutionModel
 from quarterline.brain.optimizer import MarketInput, OptimizerResult, solve_joint_log_growth
 from quarterline.brain.pooling import FTRLLogOddsPooler
 from quarterline.brain.posterior import ConfidencePosterior
+from quarterline.brain.structural_arb import analyze_structural_arbitrage
 from quarterline.brain.volatility import MultiHorizonVolatilityMixer
 from quarterline.data.kalshi_client import ParsedOrderbook
 from quarterline.data.proxy_index import BasisTracker
 from quarterline.sim.ledger import PaperLedger
 from quarterline.sim.simulator import PendingOrder, RestingOrder
+
+_CRYPTO_ASSETS = {"BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "AVAX", "LINK", "LTC", "SUI"}
+_INDEX_ASSETS = {"SPX", "INX", "NDX", "NASDAQ100"}
 
 
 @dataclass
@@ -33,7 +37,7 @@ class MarketSnapshotContext:
     ticker: str
     series_ticker: str
     coin: str | None
-    model_mode: str  # "settlement_kernel" or "microstructure_only"
+    model_mode: str  # "settlement_kernel", "horizon_kernel", "weather_ensemble", "sports_consensus", "microstructure_only"
     open_time: datetime
     close_time: datetime
     target_k: float | None
@@ -50,6 +54,12 @@ class MarketSnapshotContext:
     perp_ret30: float
     btc_ret5: float
     btc_ret30: float
+    event_ticker: str = ""
+    cap_strike: float | None = None
+    strike_type: str = "greater_or_equal"
+    external_p_model: float | None = None
+    external_n_eff: float | None = None
+    external_sigma: float | None = None
 
 
 @dataclass
@@ -169,8 +179,17 @@ class QuarterlineBrain:
                             r_shrunk = 0.7 * r + 0.3 * 0.65
                             corr[i, j] = corr[j, i] = max(-0.95, min(0.95, r_shrunk))
                             continue
-                # Conservative crypto correlation prior so copula never assumes independence
-                corr[i, j] = corr[j, i] = 0.65
+                ci, cj = coins[i].upper(), coins[j].upper()
+                if ci in _CRYPTO_ASSETS and cj in _CRYPTO_ASSETS:
+                    prior = 0.65
+                elif ci in _INDEX_ASSETS and cj in _INDEX_ASSETS:
+                    prior = 0.75
+                elif (ci in _CRYPTO_ASSETS and cj in _INDEX_ASSETS) or (ci in _INDEX_ASSETS and cj in _CRYPTO_ASSETS):
+                    prior = 0.25
+                else:
+                    # Distinct weather cities, sports games, or cross-category events are near-independent
+                    prior = 0.05
+                corr[i, j] = corr[j, i] = prior
         return corr
 
     def decide(
@@ -201,6 +220,27 @@ class QuarterlineBrain:
 
         effective_cash = max(0.0, ledger.available_cash - in_flight_cash_committed)
 
+        # Universal Structural Arbitrage scan across all active multi-bracket & threshold-ladder events
+        arb_rows = []
+        for ctx in contexts:
+            ob = ctx.orderbook
+            if ob.yes_mid is not None and ctx.event_ticker:
+                arb_rows.append(
+                    {
+                        "ticker": ctx.ticker,
+                        "event_ticker": ctx.event_ticker,
+                        "strike_type": ctx.strike_type,
+                        "floor_strike": ctx.target_k,
+                        "cap_strike": ctx.cap_strike,
+                        "yes_bid": ob.yes_best_bid,
+                        "yes_ask": ob.yes_best_ask,
+                        "no_bid": ob.no_best_bid,
+                        "no_ask": ob.no_best_ask,
+                        "yes_mid": ob.yes_mid,
+                    }
+                )
+        arb_signals = analyze_structural_arbitrage(arb_rows) if arb_rows else {}
+
         for ctx in contexts:
             rem = (ctx.close_time - now).total_seconds()
             if rem <= 1.0:
@@ -210,10 +250,42 @@ class QuarterlineBrain:
             if p_mkt is None or not (0.001 <= p_mkt <= 0.999):
                 continue
 
-            micro_only = ctx.model_mode != "settlement_kernel" or ctx.coin is None or ctx.target_k is None or ctx.proxy_price is None
-
             jump_ratio = 0.0
-            if not micro_only and ctx.coin and ctx.proxy_price and ctx.target_k:
+            sigma, mu, nu = 0.0, 0.0, 6.0
+            model_n_eff_override: float | None = None
+
+            if ctx.model_mode in ("weather_ensemble", "sports_consensus"):
+                if ctx.external_p_model is not None and 0.001 <= ctx.external_p_model <= 0.999:
+                    p_model = float(ctx.external_p_model)
+                    model_n_eff_override = ctx.external_n_eff
+                    micro_only = False
+                else:
+                    p_model = p_mkt
+                    micro_only = True
+            elif ctx.model_mode == "horizon_kernel" and ctx.coin and ctx.proxy_price and (ctx.target_k is not None or ctx.cap_strike is not None):
+                if ctx.external_sigma is not None and ctx.external_sigma > 0:
+                    sigma = float(ctx.external_sigma)
+                    mu = 0.0
+                    nu = 8.0
+                else:
+                    vol = self._get_vol(ctx.coin)
+                    sigma = vol.get_sigma(now.timestamp())
+                    mu = 0.0
+                    nu = max(6.0, vol.get_nu())
+                    jump_ratio = vol.jump_ratio()
+                k_out = horizon_bracket_probability(
+                    spot_price=ctx.proxy_price,
+                    floor_strike=ctx.target_k,
+                    cap_strike=ctx.cap_strike,
+                    strike_type=ctx.strike_type,
+                    seconds_remaining=rem,
+                    sigma_per_sqrt_s=sigma,
+                    mu_per_s=mu,
+                    nu=nu,
+                )
+                p_model = k_out.p_model
+                micro_only = False
+            elif ctx.model_mode == "settlement_kernel" and ctx.coin and ctx.proxy_price and ctx.target_k:
                 vol = self._get_vol(ctx.coin)
                 basis = self._get_basis(ctx.coin)
                 sigma = vol.get_sigma(now.timestamp())
@@ -233,9 +305,21 @@ class QuarterlineBrain:
                     observed_avg_m=ctx.observed_60s_avg,
                 )
                 p_model = k_out.p_model
+                micro_only = False
             else:
-                sigma, mu, nu = 0.0, 0.0, 6.0
                 p_model = p_mkt
+                micro_only = True
+
+            # Fuse Universal Structural Arbitrage signal if a genuine sum or monotonicity violation exists
+            arb_sig = arb_signals.get(ctx.ticker)
+            if arb_sig is not None:
+                if micro_only:
+                    p_model = arb_sig.p_fair
+                    model_n_eff_override = arb_sig.n_eff
+                    micro_only = False
+                else:
+                    p_model = max(0.001, min(0.999, 0.55 * p_model + 0.45 * arb_sig.p_fair))
+                    model_n_eff_override = max(model_n_eff_override or 0.0, arb_sig.n_eff)
 
             prev_sp = self._prev_spread.get(ctx.ticker)
             feats = extract_market_features(
@@ -295,7 +379,7 @@ class QuarterlineBrain:
             )
             p_desk_raw = desk_eval.p_desk
             p_star = post.calibrate(p_desk_raw)
-            n_eff = desk_eval.n_eff_adjusted
+            n_eff = max(desk_eval.n_eff_adjusted, model_n_eff_override) if model_n_eff_override is not None else desk_eval.n_eff_adjusted
 
             # Sample up to 6 training snapshots per window for online FTRL + Senior Quant Desk updates on settlement
             # Store raw p_desk_raw for Platt calibration so recalibration never self-compounds
@@ -504,6 +588,7 @@ class QuarterlineBrain:
                     maker_sell_no_price=maker_sell_no_p,
                     maker_sell_no_fill_prob=maker_sell_no_pi,
                     adverse_selection_delta=self.maker_model.adverse_selection_delta,
+                    seconds_remaining=rem,
                 )
             )
             coins_for_corr.append(ctx.coin or ctx.series_ticker)

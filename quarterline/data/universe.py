@@ -208,3 +208,277 @@ async def discover_15m_universe(
         discovered_series[st] = ds
 
     return discovered_series, list(matched_markets.values())
+
+
+# Core Multi-Category v1 curated high-edge series families (zero hardcoded trading limits)
+_CRYPTO_DAILY_SERIES: dict[str, str] = {
+    "KXBTC": "BTC",
+    "KXBTCD": "BTC",
+    "KXETH": "ETH",
+    "KXETHD": "ETH",
+    "KXSOL": "SOL",
+    "KXSOLD": "SOL",
+    "KXXRP": "XRP",
+    "KXXRPD": "XRP",
+}
+
+_FINANCIALS_SERIES: dict[str, str] = {
+    "KXINX": "SPX",
+    "KXINXU": "SPX",
+    "KXSPX": "SPX",
+    "KXNASDAQ100": "NDX",
+    "KXNASDAQ100U": "NDX",
+    "KXNDX": "NDX",
+}
+
+_SPORTS_SERIES: dict[str, str] = {
+    "KXNBAGAME": "NBA",
+    "KXNFLGAME": "NFL",
+    "KXNHLGAME": "NHL",
+    "KXMLBGAME": "MLB",
+}
+
+_WEATHER_PREFERRED_SERIES: list[str] = [
+    "KXHIGHNY", "KXLOWTNYC", "KXHIGHCHI", "KXLOWTCHI",
+    "KXHIGHMIA", "KXLOWTMIA", "KXHIGHAUS", "KXLOWTAUS",
+    "KXHIGHDEN", "KXLOWTDEN", "KXHIGHLAX", "KXLOWTLAX",
+    "KXHIGHPHIL", "KXLOWTPHIL", "KXHIGHTDAL", "KXLOWTDAL",
+    "KXHIGHTHOU", "KXLOWTHOU", "KXHIGHTATL", "KXLOWTATL",
+    "KXHIGHTBOS", "KXLOWTBOS", "KXHIGHTSEA", "KXLOWTSEA",
+    "KXHIGHTPHX", "KXLOWTPHX", "KXHIGHTSFO", "KXLOWTSFO",
+    "KXHIGHTSAN", "KXLOWTSAN",
+]
+
+
+def _has_active_quote(parsed: dict[str, Any]) -> bool:
+    """Return True if a market has a live tradable quote (not a dead 0c/100c empty shell)."""
+    yb, ya = parsed.get("yes_bid"), parsed.get("yes_ask")
+    nb, na = parsed.get("no_bid"), parsed.get("no_ask")
+    if yb is not None and ya is not None and (0.01 <= yb <= 0.99 or 0.01 <= ya <= 0.99):
+        return True
+    if nb is not None and na is not None and (0.01 <= nb <= 0.99 or 0.01 <= na <= 0.99):
+        return True
+    return False
+
+
+async def discover_multicategory_universe(
+    client: KalshiPublicClient,
+    *,
+    enable_15m_crypto: bool = False,
+    enable_weather: bool = True,
+    enable_crypto_daily: bool = True,
+    enable_financials: bool = True,
+    enable_sports: bool = True,
+    max_horizon_hours: float = 48.0,
+    max_active_markets: int = 60,
+    llm_rules_parser: Any | None = None,
+) -> tuple[dict[str, DiscoveredSeries], list[dict[str, Any]]]:
+    """Discover high-edge multi-category Kalshi markets across Weather, Hourly/Daily Crypto,
+    S&P 500 / Nasdaq-100 Financials, Sports Single-Game outcomes, and optional 15m Crypto.
+
+    Every market discovered belongs to a category with a real mathematical or data pricing model
+    (and multi-bracket events automatically feed the universal structural arbitrage scanner).
+    """
+    from quarterline.data.weather_feed import parse_weather_series
+
+    now_utc = datetime.now(timezone.utc)
+    max_horizon_s = max(3600.0, float(max_horizon_hours) * 3600.0)
+
+    discovered_series: dict[str, DiscoveredSeries] = {}
+    matched_markets: dict[str, dict[str, Any]] = {}
+
+    # 1. Optional 15-minute crypto (disabled by default in Multi-Category v1)
+    if enable_15m_crypto:
+        s15, m15 = await discover_15m_universe(client, llm_rules_parser=llm_rules_parser)
+        discovered_series.update(s15)
+        for m in m15:
+            matched_markets[m["ticker"]] = m
+
+    def _register_series(
+        st: str,
+        *,
+        title: str,
+        category: str,
+        underlying: str | None,
+        model_mode: str,
+        fee_type: str = "quadratic",
+        fee_multiplier: float = 1.0,
+        maker_multiplier: float = 0.0,
+    ) -> None:
+        if st in discovered_series:
+            return
+        discovered_series[st] = DiscoveredSeries(
+            series_ticker=st,
+            title=title,
+            category=category,
+            underlying=underlying,
+            settlement_index=underlying,
+            settlement_precision=2,
+            target_rule=model_mode,
+            averaging_method="point_in_time",
+            tie_rule="greater_or_equal",
+            fee_type=fee_type,
+            fee_multiplier=fee_multiplier,
+            maker_multiplier=maker_multiplier,
+            model_mode=model_mode,
+            rules_json={"model_mode": model_mode, "underlying": underlying, "category": category},
+        )
+
+    def _admit_market(raw_m: dict[str, Any], *, max_rem_s: float) -> dict[str, Any] | None:
+        parsed = client.parse_market_fields(raw_m)
+        if is_mve_parlay_market(parsed):
+            return None
+        ct = parsed.get("close_time")
+        if ct is None:
+            return None
+        rem = (ct - now_utc).total_seconds()
+        if rem <= 60.0 or rem > max_rem_s:
+            return None
+        if not _has_active_quote(parsed):
+            return None
+        return parsed
+
+    # 2. Daily Weather Ensembles (Climate and Weather: High/Low US Cities)
+    if enable_weather:
+        weather_added = 0
+        for st in _WEATHER_PREFERRED_SERIES:
+            if weather_added >= 24:
+                break
+            parsed_w = parse_weather_series(st)
+            if parsed_w is None:
+                continue
+            metric, city_code = parsed_w
+            try:
+                raw_ms = await client.list_markets(status="open", series_ticker=st, limit=20, max_pages=1)
+            except Exception:
+                continue
+            admitted = []
+            for rm in raw_ms:
+                pm = _admit_market(rm, max_rem_s=max_horizon_s)
+                if pm is not None:
+                    admitted.append(pm)
+            if not admitted:
+                continue
+            # Keep the soonest event_ticker's full bracket set so structural arb sees all brackets!
+            admitted.sort(key=lambda x: x["close_time"])
+            soonest_ev = admitted[0]["event_ticker"]
+            ev_brackets = [m for m in admitted if m["event_ticker"] == soonest_ev][:8]
+            _register_series(
+                st,
+                title=f"Weather {metric.title()} {city_code}",
+                category="Climate and Weather",
+                underlying=city_code,
+                model_mode="weather_ensemble",
+            )
+            for pm in ev_brackets:
+                matched_markets[pm["ticker"]] = pm
+                weather_added += 1
+
+    # 3. Hourly / Daily Crypto Brackets (BTC, ETH, SOL, XRP)
+    if enable_crypto_daily:
+        crypto_added = 0
+        for st, coin in _CRYPTO_DAILY_SERIES.items():
+            if crypto_added >= 16:
+                break
+            try:
+                raw_ms = await client.list_markets(status="open", series_ticker=st, limit=30, max_pages=1)
+            except Exception:
+                continue
+            admitted = []
+            for rm in raw_ms:
+                pm = _admit_market(rm, max_rem_s=max_horizon_s)
+                if pm is not None and (pm.get("floor_strike") is not None or pm.get("cap_strike") is not None):
+                    yb, ya = pm.get("yes_bid") or 0.0, pm.get("yes_ask") or 1.0
+                    mid = 0.5 * (yb + ya)
+                    if 0.04 <= mid <= 0.96:
+                        admitted.append(pm)
+            if not admitted:
+                continue
+            admitted.sort(key=lambda x: (x["close_time"], abs(0.5 - 0.5 * ((x.get("yes_bid") or 0.0) + (x.get("yes_ask") or 1.0)))))
+            soonest_ev = admitted[0]["event_ticker"]
+            ev_mkts = [m for m in admitted if m["event_ticker"] == soonest_ev][:6]
+            _register_series(
+                st,
+                title=f"{coin} Hourly/Daily Brackets",
+                category="Crypto",
+                underlying=coin,
+                model_mode="horizon_kernel",
+            )
+            for pm in ev_mkts:
+                matched_markets[pm["ticker"]] = pm
+                crypto_added += 1
+
+    # 4. Financials: S&P 500 & Nasdaq-100 Daily/Weekly Brackets
+    if enable_financials:
+        fin_added = 0
+        for st, idx_sym in _FINANCIALS_SERIES.items():
+            if fin_added >= 12:
+                break
+            try:
+                raw_ms = await client.list_markets(status="open", series_ticker=st, limit=30, max_pages=1)
+            except Exception:
+                continue
+            admitted = []
+            for rm in raw_ms:
+                pm = _admit_market(rm, max_rem_s=max(max_horizon_s, 96.0 * 3600.0))
+                if pm is not None and (pm.get("floor_strike") is not None or pm.get("cap_strike") is not None):
+                    yb, ya = pm.get("yes_bid") or 0.0, pm.get("yes_ask") or 1.0
+                    mid = 0.5 * (yb + ya)
+                    if 0.04 <= mid <= 0.96:
+                        admitted.append(pm)
+            if not admitted:
+                continue
+            admitted.sort(key=lambda x: (x["close_time"], abs(0.5 - 0.5 * ((x.get("yes_bid") or 0.0) + (x.get("yes_ask") or 1.0)))))
+            soonest_ev = admitted[0]["event_ticker"]
+            ev_mkts = [m for m in admitted if m["event_ticker"] == soonest_ev][:6]
+            _register_series(
+                st,
+                title=f"{idx_sym} Index Brackets",
+                category="Financials",
+                underlying=idx_sym,
+                model_mode="horizon_kernel",
+            )
+            for pm in ev_mkts:
+                matched_markets[pm["ticker"]] = pm
+                fin_added += 1
+
+    # 5. Sports Single-Game Outcomes (NBA, NFL, NHL, MLB)
+    if enable_sports:
+        sports_added = 0
+        for st, league in _SPORTS_SERIES.items():
+            if sports_added >= 12:
+                break
+            try:
+                raw_ms = await client.list_markets(status="open", series_ticker=st, limit=30, max_pages=1)
+            except Exception:
+                continue
+            admitted = []
+            for rm in raw_ms:
+                pm = _admit_market(rm, max_rem_s=max(max_horizon_s, 96.0 * 3600.0))
+                if pm is not None:
+                    yb, ya = pm.get("yes_bid") or 0.0, pm.get("yes_ask") or 1.0
+                    mid = 0.5 * (yb + ya)
+                    if 0.05 <= mid <= 0.95:
+                        admitted.append(pm)
+            if not admitted:
+                continue
+            admitted.sort(key=lambda x: x["close_time"])
+            _register_series(
+                st,
+                title=f"{league} Single-Game Outcomes",
+                category="Sports",
+                underlying=league,
+                model_mode="sports_consensus",
+            )
+            for pm in admitted[:4]:
+                matched_markets[pm["ticker"]] = pm
+                sports_added += 1
+
+    # Bound total active markets cleanly for Northflank 0.1 vCPU / 256 MB RAM
+    all_mkts = list(matched_markets.values())
+    if len(all_mkts) > max_active_markets:
+        all_mkts.sort(key=lambda x: x["close_time"])
+        all_mkts = all_mkts[:max_active_markets]
+
+    return discovered_series, all_mkts
+

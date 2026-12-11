@@ -295,6 +295,7 @@ class KalshiPublicClient:
         last_price = _parse_float(m.get("last_price_dollars"))
         volume = _parse_float(m.get("volume_fp"), 0.0) or 0.0
         floor_strike = _parse_float(m.get("floor_strike"))
+        cap_strike = _parse_float(m.get("cap_strike"))
         exp_val = _parse_float(m.get("expiration_value"))
         result = m.get("result") or None
         if isinstance(result, str) and not result.strip():
@@ -308,6 +309,7 @@ class KalshiPublicClient:
             "open_time": open_time,
             "close_time": close_time,
             "floor_strike": floor_strike,
+            "cap_strike": cap_strike,
             "strike_type": str(m.get("strike_type", "greater_or_equal")),
             "rules_primary": str(m.get("rules_primary", "")),
             "rules_secondary": str(m.get("rules_secondary", "")),

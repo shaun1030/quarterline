@@ -37,9 +37,21 @@ class Settings(BaseSettings):
 
     # Discovery & polling intervals
     discovery_interval_seconds: int = 600
+    poll_interval_long_seconds: float = 30.0
     poll_interval_early_seconds: float = 5.0
     poll_interval_late_seconds: float = 1.0
+    long_window_threshold_seconds: float = 1800.0
     late_window_threshold_seconds: float = 120.0
+
+    # Multi-Category Universe toggles (v1: focus on high-edge categories, retire 15m crypto churn by default)
+    enable_15m_crypto: bool = False
+    enable_weather: bool = True
+    enable_crypto_daily: bool = True
+    enable_financials: bool = True
+    enable_sports: bool = True
+    enable_structural_arb: bool = True
+    max_horizon_hours: float = 48.0
+    max_active_markets: int = 60
 
     @property
     def async_database_url(self) -> str:
