@@ -20,6 +20,7 @@ from quarterline.data.kalshi_client import KalshiPublicClient
 from quarterline.data.perp_feed import PerpLeadLagFeed
 from quarterline.data.proxy_index import ProxyIndexFeed
 from quarterline.data.recorder import MarketRecorder
+from quarterline.data.universe import is_mve_parlay_market
 from quarterline.db.models import (
     AnomalyLog,
     BotState,
@@ -91,6 +92,15 @@ class QuarterlineBot:
                     self.brain.governance.champion_version,
                     self.brain.bandit.active_kappa,
                 )
+
+        # Idempotent one-time capital top-up requested by Shaun after Review #2 structural fixes
+        if self.ledger.apply_deposit_once("topup_2026_12_10_400", 400.0):
+            logger.info(
+                "Applied one-time capital top-up +$400.00 -> cash=$%.2f (starting_bankroll=$%.2f)",
+                self.ledger.cash,
+                self.ledger.starting_bankroll,
+            )
+            await self.save_persisted_state()
 
     async def reconcile_state(self) -> None:
         """Heal orphaned/zombie positions from restarts and reconcile reserved_cash against live resting orders."""
@@ -356,6 +366,8 @@ class QuarterlineBot:
             self._last_decision_ts = now_mono
             contexts: list[MarketSnapshotContext] = []
             for tkr, m in list(self.recorder.active_markets.items()):
+                if is_mve_parlay_market(m):
+                    continue
                 ob = self.recorder.latest_books.get(tkr)
                 if ob is None:
                     continue

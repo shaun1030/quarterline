@@ -26,9 +26,10 @@ class AsyncLLMHelper:
         self.timeout_s = timeout_s
         self.last_status: str = "unconfigured" if not self.api_key else "ready"
         self._client: Any = None
+        self._auth_disabled: bool = False
 
     def _get_client(self) -> Any:
-        if not self.api_key:
+        if not self.api_key or self._auth_disabled:
             return None
         if self._client is None:
             from openai import AsyncOpenAI
@@ -41,6 +42,9 @@ class AsyncLLMHelper:
         return self._client
 
     async def _complete(self, system: str, user: str, max_tokens: int = 180) -> str | None:
+        if self._auth_disabled:
+            self.last_status = "disabled_auth_error"
+            return None
         client = self._get_client()
         if client is None:
             self.last_status = "fallback_no_key"
@@ -61,7 +65,12 @@ class AsyncLLMHelper:
             self.last_status = "ok"
             return (resp.choices[0].message.content or "").strip()
         except Exception as exc:
-            self.last_status = f"error:{type(exc).__name__}"
+            err_name = type(exc).__name__
+            if err_name in ("AuthenticationError", "PermissionDeniedError"):
+                self._auth_disabled = True
+                self.last_status = "disabled_auth_error"
+            else:
+                self.last_status = f"error:{err_name}"
             return None
 
     async def narrate_trade(

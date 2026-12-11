@@ -293,14 +293,16 @@ class QuarterlineBrain:
                 adverse_selection_delta=self.maker_model.adverse_selection_delta,
                 coin=ctx.coin,
             )
-            p_star = desk_eval.p_desk
+            p_desk_raw = desk_eval.p_desk
+            p_star = post.calibrate(p_desk_raw)
             n_eff = desk_eval.n_eff_adjusted
 
             # Sample up to 6 training snapshots per window for online FTRL + Senior Quant Desk updates on settlement
+            # Store raw p_desk_raw for Platt calibration so recalibration never self-compounds
             buf = self._window_training_rows.setdefault(ctx.ticker, [])
             if len(buf) < 6 and (not buf or abs(buf[-1][4] - rem) >= 120.0):
                 active_pod_probs = {pid: est.p_est for pid, est in desk_eval.pod_estimates.items() if est.active}
-                buf.append((x_vec, p_model, p_star, ctx.proxy_price or 0.0, rem, p_mkt, active_pod_probs))
+                buf.append((x_vec, p_model, p_desk_raw, ctx.proxy_price or 0.0, rem, p_mkt, active_pod_probs))
 
             diagnostics[ctx.ticker] = MarketModelDiagnostics(
                 ticker=ctx.ticker,

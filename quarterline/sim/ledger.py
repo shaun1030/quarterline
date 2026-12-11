@@ -99,6 +99,16 @@ class PaperLedger:
         self.fees_by_series: dict[str, float] = {}
         self.wins: int = 0
         self.losses: int = 0
+        self.applied_deposits: list[str] = []
+
+    def apply_deposit_once(self, deposit_id: str, amount: float) -> bool:
+        """Idempotently credit a one-time capital deposit (never double-credits on restart)."""
+        if deposit_id in self.applied_deposits or amount <= 0:
+            return False
+        self.cash += float(amount)
+        self.starting_bankroll += float(amount)
+        self.applied_deposits.append(deposit_id)
+        return True
 
     @property
     def available_cash(self) -> float:
@@ -328,6 +338,7 @@ class PaperLedger:
             "fees_by_series": self.fees_by_series,
             "wins": self.wins,
             "losses": self.losses,
+            "applied_deposits": list(self.applied_deposits),
         }
 
     @classmethod
@@ -350,4 +361,5 @@ class PaperLedger:
         led.fees_by_series = {k: float(v) for k, v in d.get("fees_by_series", {}).items()}
         led.wins = int(d.get("wins", 0))
         led.losses = int(d.get("losses", 0))
+        led.applied_deposits = [str(x) for x in d.get("applied_deposits", [])]
         return led

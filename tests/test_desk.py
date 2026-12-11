@@ -371,19 +371,19 @@ def test_mve_parlay_exclusion_and_bandit_regime_adaptation_and_late_window_clt()
         },
     }
     bandit = AppetiteBandit.from_dict(legacy_state)
-    # Legacy schema v2 state cleanly resets to sub-Kelly arms starting at 0.35x (no over-Kelly 2.0x)
-    assert bandit.active_kappa == 0.35
+    # Legacy schema v2/v3 state cleanly resets to sub-Kelly arms starting at 0.25x (no over-Kelly 2.0x)
+    assert bandit.active_kappa == 0.25
     assert all(k <= 1.0 for k in bandit.arms)
-    assert bandit.arms[0.35].eff_n == 0.0
+    assert bandit.arms[0.25].eff_n == 0.0
     # Feed 15 noisy/losing windows -> LCB must shift down to conservative sub-Kelly (<= 0.20)
     for i in range(15):
-        bandit.update_all_shadows(-0.02 if i % 2 == 0 else 0.005, live_kappa_used=0.35)
+        bandit.update_all_shadows(-0.02 if i % 2 == 0 else 0.005, live_kappa_used=0.25)
     assert bandit.choose_kappa() <= 0.20
 
     # Fresh bandit fed 25 consistently profitable windows -> LCB climbs to >= 0.75 (never > 1.0)
     bandit_win = AppetiteBandit()
     for _ in range(25):
-        bandit_win.update_all_shadows(0.015, live_kappa_used=0.35)
+        bandit_win.update_all_shadows(0.015, live_kappa_used=0.25)
     assert bandit_win.choose_kappa() >= 0.75
     assert bandit_win.choose_kappa() <= 1.0
 
@@ -437,6 +437,59 @@ def test_mve_parlay_exclusion_and_bandit_regime_adaptation_and_late_window_clt()
     assert out.in_averaging_window
     assert out.nu > 8.0
     assert out.p_model > 0.995
+
+
+def test_review2_platt_recalibration_maker_dominance_and_idempotent_deposit() -> None:
+    import numpy as np
+    from quarterline.brain.optimizer import MarketInput, solve_joint_log_growth
+    from quarterline.brain.posterior import ConfidencePosterior
+    from quarterline.sim.ledger import PaperLedger
+
+    # 1. Online Platt recalibrator compresses systematically overconfident <10c tail forecasts
+    post = ConfidencePosterior("KXDOGE15M")
+    for _ in range(35):
+        post.record(0.15, 0)  # predicted 15%, actual 0%
+    assert post.calibrate(0.15) < 0.13
+
+    # 2. Fee-aware maker-vs-taker routing: marginal 3c edge at 50c routes to $0-fee maker, NOT taker
+    mk = MarketInput(
+        ticker="KXBTC15M-MKR",
+        series_ticker="KXBTC15M",
+        coin="BTC",
+        p_star=0.56,
+        n_eff=100.0,
+        yes_ask=0.51,
+        yes_ask_depth=200.0,
+        no_ask=0.51,
+        no_ask_depth=200.0,
+        yes_bid=0.49,
+        yes_bid_depth=200.0,
+        no_bid=0.49,
+        no_bid_depth=200.0,
+        maker_yes_price=0.495,
+        maker_yes_fill_prob=0.55,
+    )
+    res = solve_joint_log_growth(
+        cash=500.0,
+        markets=[mk],
+        corr_matrix=np.ones((1, 1)),
+        kappa=0.25,
+        num_scenarios=1000,
+        seed=42,
+    )
+    kinds = {a.kind for a, _ in res.selected_actions}
+    assert "taker_buy_yes" not in kinds
+    assert "maker_buy_yes" in kinds
+
+    # 3. Idempotent one-time $400 capital top-up survives restart serialization without double-crediting
+    led = PaperLedger(500.0)
+    led.cash = 83.94
+    assert led.apply_deposit_once("topup_2026_12_10_400", 400.0) is True
+    assert round(led.cash, 2) == 483.94
+    assert round(led.starting_bankroll, 2) == 900.0
+    restored = PaperLedger.from_dict(led.to_dict())
+    assert restored.apply_deposit_once("topup_2026_12_10_400", 400.0) is False
+    assert round(restored.cash, 2) == 483.94
 
 
 

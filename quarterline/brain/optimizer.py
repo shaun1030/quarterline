@@ -187,26 +187,45 @@ def solve_joint_log_growth(
         y_vec = outcomes[:, i]
         n_vec = 1.0 - y_vec
 
-        # Uncertainty-aware taker execution friction (spread crossing + posterior estimation uncertainty).
-        # Routes marginal 1-3c perceived edges to $0-fee passive maker orders while preserving taker
-        # execution whenever genuine edge clearly exceeds fee + spread + model uncertainty.
+        # Logit-space posterior uncertainty LCB + spread crossing cost.
+        # In logit space, sigma_logit = 1 / sqrt(n_eff * p * (1 - p)), which naturally widens
+        # at extreme <10c tails (stopping phantom longshot bets) without any hardcoded price wall.
         if mk.yes_ask is not None and mk.yes_bid is not None and mk.yes_ask >= mk.yes_bid:
             book_spread = float(mk.yes_ask - mk.yes_bid)
         elif mk.no_ask is not None and mk.no_bid is not None and mk.no_ask >= mk.no_bid:
             book_spread = float(mk.no_ask - mk.no_bid)
         else:
             book_spread = 0.01
-        post_std = math.sqrt(max(1e-6, mk.p_star * (1.0 - mk.p_star)) / (max(2.0, mk.n_eff) + 1.0))
+        p_clamped = max(1e-4, min(1.0 - 1e-4, mk.p_star))
+        p_logit = math.log(p_clamped / (1.0 - p_clamped))
+        sigma_logit = 1.0 / math.sqrt(max(1.0, mk.n_eff) * p_clamped * (1.0 - p_clamped))
+        p_yes_lcb = 1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, p_logit - 0.50 * sigma_logit))))
+        p_no_lcb = 1.0 - (1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, p_logit + 0.50 * sigma_logit)))))
+        post_std = math.sqrt(max(1e-6, p_clamped * (1.0 - p_clamped)) / (max(2.0, mk.n_eff) + 1.0))
         taker_slip = 0.50 * book_spread + 0.35 * post_std
 
         sellable_yes = mk.held_yes if mk.sellable_yes is None else max(0.0, mk.sellable_yes)
         sellable_no = mk.held_no if mk.sellable_no is None else max(0.0, mk.sellable_no)
 
-        # 1. Taker BUY YES (physical netting + wait for any in-flight taker on this ticker to confirm)
+        # Fee-aware Maker-vs-Taker EV comparison for entries:
+        # Cross as a taker ONLY when net-of-fee LCB taker EV is strictly positive AND beats
+        # the expected net value of posting a $0-fee passive maker limit quote.
+        maker_yes_ev = -float("inf")
+        if mk.held_no <= 0.01 and mk.maker_yes_price is not None and mk.maker_yes_fill_prob > 0.01:
+            maker_yes_fee = mk.maker_multiplier * 0.0175 * mk.maker_yes_price * (1.0 - mk.maker_yes_price)
+            maker_yes_ev = mk.maker_yes_fill_prob * (p_yes_lcb - mk.maker_yes_price - maker_yes_fee - mk.adverse_selection_delta)
+
+        maker_no_ev = -float("inf")
+        if mk.held_yes <= 0.01 and mk.maker_no_price is not None and mk.maker_no_fill_prob > 0.01:
+            maker_no_fee = mk.maker_multiplier * 0.0175 * mk.maker_no_price * (1.0 - mk.maker_no_price)
+            maker_no_ev = mk.maker_no_fill_prob * (p_no_lcb - mk.maker_no_price - maker_no_fee - mk.adverse_selection_delta)
+
+        # 1. Taker BUY YES (physical netting + in-flight guard + beats maker EV after full taker fee)
         if not mk.has_pending_taker and mk.held_no <= 0.01 and cash > 0.01 and mk.yes_ask is not None and 0.001 <= mk.yes_ask <= 0.999 and mk.yes_ask_depth > 0:
             fee_u = _marginal_taker_fee_per_contract(mk.yes_ask, mk.fee_multiplier, mk.fee_type)
             cost_u = mk.yes_ask + fee_u
-            if cost_u < 1.0:
+            taker_yes_ev = p_yes_lcb - cost_u - 0.50 * book_spread
+            if cost_u < 1.0 and taker_yes_ev > 0.0 and taker_yes_ev > maker_yes_ev:
                 max_q = min(mk.yes_ask_depth, cash / max(cost_u, 1e-4))
                 actions.append(
                     CandidateAction(
@@ -225,11 +244,12 @@ def solve_joint_log_growth(
                     )
                 )
 
-        # 2. Taker BUY NO (physical netting + wait for any in-flight taker on this ticker to confirm)
+        # 2. Taker BUY NO (physical netting + in-flight guard + beats maker EV after full taker fee)
         if not mk.has_pending_taker and mk.held_yes <= 0.01 and cash > 0.01 and mk.no_ask is not None and 0.001 <= mk.no_ask <= 0.999 and mk.no_ask_depth > 0:
             fee_u = _marginal_taker_fee_per_contract(mk.no_ask, mk.fee_multiplier, mk.fee_type)
             cost_u = mk.no_ask + fee_u
-            if cost_u < 1.0:
+            taker_no_ev = p_no_lcb - cost_u - 0.50 * book_spread
+            if cost_u < 1.0 and taker_no_ev > 0.0 and taker_no_ev > maker_no_ev:
                 max_q = min(mk.no_ask_depth, cash / max(cost_u, 1e-4))
                 actions.append(
                     CandidateAction(

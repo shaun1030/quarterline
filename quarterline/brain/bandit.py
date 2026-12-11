@@ -8,8 +8,8 @@ from typing import Any
 
 import numpy as np
 
-KAPPA_ARMS = [0.10, 0.20, 0.35, 0.50, 0.75, 1.0]
-BANDIT_SCHEMA_VERSION = 3
+KAPPA_ARMS = [0.10, 0.20, 0.25, 0.35, 0.50, 0.75, 1.0]
+BANDIT_SCHEMA_VERSION = 4
 
 
 @dataclass
@@ -114,7 +114,7 @@ class AppetiteBandit:
             k: KappaArmState(kappa=k, shadow_equity=starting_bankroll, equity_curve=[starting_bankroll])
             for k in KAPPA_ARMS
         }
-        self.active_kappa: float = 0.35  # balanced sub-Kelly warmup default (no over-Kelly ruin)
+        self.active_kappa: float = 0.25  # disciplined sub-Kelly warmup default (no over-Kelly ruin)
 
     def choose_kappa(self, seed: int | None = None) -> float:
         max_eff = max((arm.eff_n for arm in self.arms.values()), default=0.0)

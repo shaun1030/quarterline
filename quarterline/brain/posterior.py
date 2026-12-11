@@ -20,9 +20,38 @@ class ConfidencePosterior:
         self.max_n_eff = max_n_eff
         # Rolling (p_star, outcome) pairs for calibration tracking
         self.history: deque[tuple[float, int]] = deque(maxlen=500)
+        # Lightweight 2-parameter online Platt recalibrator: p_cal = sigmoid(a * logit(p) + b)
+        self.platt_a: float = 1.0
+        self.platt_b: float = 0.0
+
+    def _platt_step(self, p_raw: float, outcome: int) -> None:
+        p = max(1e-4, min(1.0 - 1e-4, float(p_raw)))
+        x = math.log(p / (1.0 - p))
+        z = max(-12.0, min(12.0, self.platt_a * x + self.platt_b))
+        p_hat = 1.0 / (1.0 + math.exp(-z))
+        err = p_hat - float(outcome)
+        lr = 0.02
+        l2 = 0.05
+        # L2-regularized SGD toward identity (a=1.0, b=0.0)
+        self.platt_a -= lr * (err * x + l2 * (self.platt_a - 1.0))
+        self.platt_b -= lr * (err + l2 * self.platt_b)
+        self.platt_a = max(0.55, min(1.25, self.platt_a))
+        self.platt_b = max(-0.50, min(0.50, self.platt_b))
 
     def record(self, p_star: float, outcome: int) -> None:
-        self.history.append((max(1e-4, min(1.0 - 1e-4, float(p_star))), int(outcome)))
+        p = max(1e-4, min(1.0 - 1e-4, float(p_star)))
+        y = int(outcome)
+        self.history.append((p, y))
+        self._platt_step(p, y)
+
+    def calibrate(self, p_raw: float) -> float:
+        """Apply online Platt logit recalibration once >= 20 settled windows exist."""
+        p = max(0.002, min(0.998, float(p_raw)))
+        if len(self.history) < 20:
+            return p
+        x = math.log(p / (1.0 - p))
+        z = max(-12.0, min(12.0, self.platt_a * x + self.platt_b))
+        return max(0.002, min(0.998, 1.0 / (1.0 + math.exp(-z))))
 
     def calibration_buckets(self, num_bins: int = 10) -> list[dict[str, float | int]]:
         bins: list[list[tuple[float, int]]] = [[] for _ in range(num_bins)]
@@ -75,6 +104,8 @@ class ConfidencePosterior:
             "series_family": self.series_family,
             "base_n_eff": self.base_n_eff,
             "max_n_eff": self.max_n_eff,
+            "platt_a": self.platt_a,
+            "platt_b": self.platt_b,
             "history": list(self.history),
         }
 
@@ -85,6 +116,13 @@ class ConfidencePosterior:
             base_n_eff=15.0,
             max_n_eff=150.0,
         )
+        has_platt = "platt_a" in d and "platt_b" in d
+        if has_platt:
+            obj.platt_a = max(0.55, min(1.25, float(d["platt_a"])))
+            obj.platt_b = max(-0.50, min(0.50, float(d["platt_b"])))
         for p, y in d.get("history", []):
-            obj.history.append((float(p), int(y)))
+            pf, yi = float(p), int(y)
+            obj.history.append((pf, yi))
+            if not has_platt:
+                obj._platt_step(pf, yi)
         return obj

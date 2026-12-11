@@ -168,16 +168,26 @@ class SeriesQuantDesk:
         keys = active_pods if active_pods is not None else list(POD_IDS)
         if not keys:
             return {}
-        # Apply matched-window out-of-sample skill penalty so negative-edge pods rapidly decay
-        adj_lw: dict[str, float] = {}
+        # Zero-floor pods with >=20 matched windows and strictly non-positive edge vs market
+        # (retaining only min_weight=0.01 strictly for shadow tracking), so losing pods like
+        # settlement_physics (-0.0040 over 1,535w) cannot dilute positive-edge pods.
+        positive_keys = [
+            k for k in keys
+            if self.scorecards[k].windows < 20 or self.scorecards[k].edge_vs_mkt > 0.0
+        ]
+        if not positive_keys:
+            positive_keys = list(keys)
+
+        max_lw = max(self.scorecards[k].log_weight for k in positive_keys)
+        raw: dict[str, float] = {}
         for k in keys:
-            sc = self.scorecards[k]
-            pen = 0.0
-            if sc.windows >= 15 and sc.edge_vs_mkt < 0.0:
-                pen = max(-6.0, sc.edge_vs_mkt * 150.0)
-            adj_lw[k] = sc.log_weight + pen
-        max_lw = max(adj_lw.values())
-        raw = {k: math.exp(adj_lw[k] - max_lw) for k in keys}
+            if k not in positive_keys:
+                raw[k] = 0.0
+            else:
+                sc = self.scorecards[k]
+                skill_boost = 1.0 + max(0.0, sc.edge_vs_mkt) * 200.0 if sc.windows >= 20 else 1.0
+                raw[k] = math.exp(sc.log_weight - max_lw) * skill_boost
+
         tot = sum(raw.values())
         if tot <= 0:
             eq = 1.0 / len(keys)
