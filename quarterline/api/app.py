@@ -292,6 +292,49 @@ async def get_portfolio(
     }
 
 
+CORE_CATEGORIES = ["Weather", "Sports", "Crypto (Hourly/Daily)", "Financials"]
+CATEGORY_ORDER = ["Weather", "Sports", "Crypto (Hourly/Daily)", "Financials", "Crypto (15m)", "Other"]
+
+
+def _classify_category(series_ticker: str, sm: SeriesMeta | None = None) -> str:
+    """Classify a Kalshi series into a human-readable dashboard category."""
+    mode = (sm.model_mode or "").lower() if sm else ""
+    if mode == "weather_ensemble":
+        return "Weather"
+    if mode == "sports_consensus":
+        return "Sports"
+    if mode == "financials_horizon":
+        return "Financials"
+    if mode == "crypto_horizon":
+        return "Crypto (Hourly/Daily)"
+    if mode == "settlement_kernel":
+        return "Crypto (15m)"
+
+    st = (series_ticker or "").upper()
+    sm_cat = (sm.category or "").lower() if sm else ""
+    sm_und = (sm.underlying or "").upper() if sm else ""
+
+    if (st.startswith(("KXHIGH", "KXLOW", "HIGH", "LOWT")) and "INFLATION" not in st) or sm_cat in (
+        "weather",
+        "climate",
+        "climate and weather",
+    ):
+        return "Weather"
+    if st.startswith(("KXNBA", "KXNFL", "KXNHL", "KXMLB", "KXMMA", "KXUFC", "KXNCAA", "KXPGA", "KXATP", "KXWTA", "KXMLS", "KXEPL")) or sm_cat == "sports":
+        return "Sports"
+    if (
+        st.startswith(("KXINX", "KXNASDAQ", "KXNDX", "KXSPX", "KXDOW", "KXFED", "KXCPI", "KXPCE", "KXTNOTE", "KXUSD"))
+        or sm_und in ("SPX", "NDX", "INX", "NASDAQ100")
+        or sm_cat in ("financials", "economics")
+    ):
+        return "Financials"
+    if st.endswith("15M"):
+        return "Crypto (15m)"
+    if st.startswith(("KXBTC", "KXETH", "KXSOL", "KXXRP", "KXDOGE", "KXADA", "KXBNB", "KXAVAX", "KXLINK")) or sm_cat == "crypto":
+        return "Crypto (Hourly/Daily)"
+    return "Other"
+
+
 @app.get("/api/markets", dependencies=[Depends(verify_auth)])
 async def list_markets_api(sort: str = Query(default="next_to_close")) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
@@ -302,7 +345,7 @@ async def list_markets_api(sort: str = Query(default="next_to_close")) -> dict[s
         series_rows = (await session.execute(select(SeriesMeta))).scalars().all()
         s_map = {s.series_ticker: s for s in series_rows}
         mkts = (
-            await session.execute(select(MarketRecord).order_by(desc(MarketRecord.close_time)).limit(60))
+            await session.execute(select(MarketRecord).order_by(desc(MarketRecord.close_time)).limit(100))
         ).scalars().all()
 
         items = []
@@ -324,6 +367,8 @@ async def list_markets_api(sort: str = Query(default="next_to_close")) -> dict[s
                     "ticker": m.ticker,
                     "series_ticker": m.series_ticker,
                     "coin": sm.underlying if sm else m.series_ticker,
+                    "category": _classify_category(m.series_ticker, sm),
+                    "model_mode": sm.model_mode if sm else "unknown",
                     "title": m.title,
                     "status": m.status,
                     "result": m.result,
@@ -732,11 +777,59 @@ async def submit_combo_quote(payload: ComboQuotePayload) -> dict[str, Any]:
 
 @app.get("/api/performance", dependencies=[Depends(verify_auth)])
 async def get_performance() -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    ledger_state = await _load_bot_state("ledger")
     async with session_scope() as session:
+        series_rows = (await session.execute(select(SeriesMeta))).scalars().all()
+        s_map = {s.series_ticker: s for s in series_rows}
+        live_mkts = (
+            await session.execute(
+                select(MarketRecord).where(MarketRecord.close_time > now, MarketRecord.result.is_(None))
+            )
+        ).scalars().all()
         fills = (await session.execute(select(PaperFill).where(PaperFill.estimated == False))).scalars().all()  # noqa: E712
         setts = (await session.execute(select(SettlementRecord).where(SettlementRecord.estimated == False))).scalars().all()  # noqa: E712
 
     by_series: dict[str, dict[str, float]] = {}
+    by_category: dict[str, dict[str, float]] = {
+        cat: {
+            "active_markets": 0,
+            "open_positions": 0,
+            "fills": 0,
+            "windows": 0,
+            "wins": 0,
+            "losses": 0,
+            "pnl": 0.0,
+            "fees": 0.0,
+            "log_growth": 0.0,
+        }
+        for cat in CORE_CATEGORIES
+    }
+
+    def _cat_entry(series_ticker: str) -> dict[str, float]:
+        cat = _classify_category(series_ticker, s_map.get(series_ticker))
+        return by_category.setdefault(
+            cat,
+            {
+                "active_markets": 0,
+                "open_positions": 0,
+                "fills": 0,
+                "windows": 0,
+                "wins": 0,
+                "losses": 0,
+                "pnl": 0.0,
+                "fees": 0.0,
+                "log_growth": 0.0,
+            },
+        )
+
+    for m in live_mkts:
+        _cat_entry(m.series_ticker)["active_markets"] += 1
+
+    for pos in ledger_state.get("positions", []):
+        if float(pos.get("contracts", 0)) > 0:
+            _cat_entry(pos.get("series_ticker", ""))["open_positions"] += 1
+
     by_hour: dict[int, float] = {h: 0.0 for h in range(24)}
     taker_pnl, maker_pnl, taker_fees, maker_fees = 0.0, 0.0, 0.0, 0.0
 
@@ -748,9 +841,24 @@ async def get_performance() -> dict[str, Any]:
         entry["windows"] += 1
         by_hour[s.settled_at.hour] += s.realized_pnl
 
+        ce = _cat_entry(st)
+        ce["pnl"] += s.realized_pnl
+        ce["log_growth"] += s.window_log_return
+        ce["windows"] += 1
+        if s.realized_pnl > 0:
+            ce["wins"] += 1
+        elif s.realized_pnl < 0:
+            ce["losses"] += 1
+
     for f in fills:
         entry = by_series.setdefault(f.series_ticker, {"pnl": 0.0, "log_growth": 0.0, "fees": 0.0, "windows": 0})
         entry["fees"] += f.fee
+        ce = _cat_entry(f.series_ticker)
+        ce["fills"] += 1
+        ce["fees"] += f.fee
+        if f.action == "sell" and f.realized_pnl:
+            ce["pnl"] += f.realized_pnl
+            entry["pnl"] += f.realized_pnl
         if f.execution_type == "taker":
             taker_pnl += f.realized_pnl
             taker_fees += f.fee
@@ -758,9 +866,39 @@ async def get_performance() -> dict[str, Any]:
             maker_pnl += f.realized_pnl
             maker_fees += f.fee
 
+    ordered_cats = [c for c in CATEGORY_ORDER if c in by_category] + [c for c in by_category if c not in CATEGORY_ORDER]
+    by_category_list = []
+    for cat in ordered_cats:
+        v = by_category[cat]
+        decided = int(v["wins"] + v["losses"])
+        win_rate = round((v["wins"] / decided) * 100.0, 1) if decided > 0 else 0.0
+        by_category_list.append(
+            {
+                "category": cat,
+                "active_markets": int(v["active_markets"]),
+                "open_positions": int(v["open_positions"]),
+                "fills": int(v["fills"]),
+                "windows": int(v["windows"]),
+                "wins": int(v["wins"]),
+                "losses": int(v["losses"]),
+                "win_rate": win_rate,
+                "pnl": round(v["pnl"], 2),
+                "fees": round(v["fees"], 2),
+                "log_growth": round(v["log_growth"], 5),
+            }
+        )
+
     return {
+        "by_category": by_category_list,
         "by_series": [
-            {"series": k, "pnl": round(v["pnl"], 2), "log_growth": round(v["log_growth"], 5), "fees": round(v["fees"], 2), "windows": int(v["windows"])}
+            {
+                "series": k,
+                "category": _classify_category(k, s_map.get(k)),
+                "pnl": round(v["pnl"], 2),
+                "log_growth": round(v["log_growth"], 5),
+                "fees": round(v["fees"], 2),
+                "windows": int(v["windows"]),
+            }
             for k, v in by_series.items()
         ],
         "by_hour": [{"hour": h, "pnl": round(p, 2)} for h, p in by_hour.items()],
@@ -896,7 +1034,7 @@ async def stream_updates(
             try:
                 port = await get_portfolio(range_key)
                 mkts = await list_markets_api("next_to_close")
-                payload = json.dumps({"portfolio": port, "markets": mkts["markets"][:20]})
+                payload = json.dumps({"portfolio": port, "markets": mkts["markets"][:60]})
                 yield f"data: {payload}\n\n"
             except Exception as exc:
                 yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"

@@ -230,3 +230,21 @@ def test_brain_multicategory_correlation_and_decide():
     assert diag.p_model == pytest.approx(0.74)
     assert diag.p_star > 0.55
     assert len(dec.optimizer_result.selected_actions) >= 1
+
+
+def test_api_category_classification():
+    from quarterline.api.app import _classify_category
+    from quarterline.db.models import SeriesMeta
+
+    assert _classify_category("KXHIGHMIA") == "Weather"
+    assert _classify_category("KXLOWTNYC") == "Weather"
+    assert _classify_category("KXNBAGAME") == "Sports"
+    assert _classify_category("KXNHLGAME") == "Sports"
+    assert _classify_category("KXINXU") == "Financials"
+    assert _classify_category("KXNASDAQ100U") == "Financials"
+    assert _classify_category("KXBTCD") == "Crypto (Hourly/Daily)"
+    assert _classify_category("KXBTC15M") == "Crypto (15m)"
+    assert _classify_category("KXETH15M") == "Crypto (15m)"
+    sm = SeriesMeta(series_ticker="CUSTOM1", model_mode="weather_ensemble")
+    assert _classify_category("CUSTOM1", sm) == "Weather"
+

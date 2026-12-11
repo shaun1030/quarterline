@@ -97,6 +97,7 @@ export default function App() {
     combo_trades: 0,
   });
   const [historyFilter, setHistoryFilter] = useState("");
+  const [marketCatFilter, setMarketCatFilter] = useState<string>("All");
   const [combosData, setCombosData] = useState<any>(null);
   const [perfData, setPerfData] = useState<any>(null);
   const [calData, setCalData] = useState<any>(null);
@@ -320,7 +321,7 @@ export default function App() {
               PAPER TRADING
             </span>
           </div>
-          <p className="text-xs text-zinc-400 mb-4">Enter your dashboard password to view your simulated 15-minute portfolio.</p>
+          <p className="text-xs text-zinc-400 mb-4">Enter your dashboard password to view your simulated multi-category portfolio.</p>
           <div className="relative mb-3">
             <Lock className="w-4 h-4 text-zinc-500 absolute left-3 top-3" />
             <input
@@ -353,7 +354,19 @@ export default function App() {
     { key: "digests", label: "Digests", icon: BookOpen },
   ];
 
-  const groupedMarkets = markets.reduce((acc: Record<string, any[]>, m) => {
+  const marketCategoryCounts = markets.reduce((acc: Record<string, number>, m) => {
+    const cat = m.category || "Other";
+    acc[cat] = (acc[cat] || 0) + 1;
+    return acc;
+  }, {});
+  const marketCategories = [
+    "All",
+    ...["Weather", "Sports", "Crypto (Hourly/Daily)", "Financials", "Crypto (15m)", "Other"].filter(
+      (c) => ["Weather", "Sports", "Crypto (Hourly/Daily)", "Financials"].includes(c) || (marketCategoryCounts[c] || 0) > 0
+    ),
+  ];
+  const filteredMarkets = marketCatFilter === "All" ? markets : markets.filter((m) => (m.category || "Other") === marketCatFilter);
+  const groupedMarkets = filteredMarkets.reduce((acc: Record<string, any[]>, m) => {
     const k = m.coin || m.series_ticker;
     acc[k] = acc[k] || [];
     acc[k].push(m);
@@ -763,7 +776,7 @@ export default function App() {
               <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-4">
                 <div className="text-sm font-bold mb-3">Open Positions</div>
                 {portfolio.open_positions.length === 0 ? (
-                  <div className="text-xs text-zinc-500 py-6 text-center">No open positions right now. The optimizer is scanning live 15m books.</div>
+                  <div className="text-xs text-zinc-500 py-6 text-center">No open positions right now. The optimizer is scanning live multi-category books.</div>
                 ) : (
                   <div className="divide-y divide-zinc-200 dark:divide-zinc-800">
                     {portfolio.open_positions.map((pos: any) => (
@@ -804,36 +817,69 @@ export default function App() {
           {/* MARKETS BROWSER */}
           {!selectedTicker && tab === "markets" && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <h2 className="text-lg font-bold">15-Minute Markets</h2>
-                <span className="text-xs text-zinc-400">Sorted by Next to Close</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-lg font-bold">Multi-Category Markets</h2>
+                <span className="text-xs text-zinc-400">{filteredMarkets.length} markets · Sorted by Next to Close</span>
               </div>
-              {Object.entries(groupedMarkets).map(([coin, list]) => (
-                <div key={coin} className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-4">
-                  <div className="text-xs font-bold uppercase text-emerald-500 mb-2">{coin}</div>
-                  <div className="divide-y divide-zinc-200 dark:divide-zinc-800">
-                    {(list as any[]).map((m) => (
-                      <button
-                        key={m.ticker}
-                        onClick={() => setSelectedTicker(m.ticker)}
-                        className="w-full py-2.5 flex items-center justify-between gap-2 text-left hover:bg-zinc-50 dark:hover:bg-zinc-800/40 px-2 rounded-lg"
-                      >
-                        <div>
-                          <div className="text-sm font-semibold flex items-center gap-2">
-                            {m.title}
-                            {m.bot_holds && <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400">HOLDING</span>}
-                          </div>
-                          <div className="text-xs text-zinc-400 tabular-nums">{m.ticker} · Vol {m.volume.toLocaleString()}</div>
-                        </div>
-                        <div className="text-right tabular-nums">
-                          <div className="text-sm font-bold text-emerald-400">YES {fmtCents(m.yes_price)}</div>
-                          <div className="text-xs text-zinc-400">{m.is_live ? fmtCountdown(m.seconds_remaining) : (m.result ? `Settled ${m.result.toUpperCase()}` : "Closed")}</div>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
+              <div className="flex flex-wrap gap-1.5">
+                {marketCategories.map((cat) => {
+                  const cnt = cat === "All" ? markets.length : (marketCategoryCounts[cat] || 0);
+                  const active = marketCatFilter === cat;
+                  return (
+                    <button
+                      key={cat}
+                      onClick={() => setMarketCatFilter(cat)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition border ${
+                        active
+                          ? "bg-emerald-500 text-zinc-950 border-emerald-500"
+                          : "bg-white dark:bg-zinc-900/60 text-zinc-400 border-zinc-200 dark:border-zinc-800 hover:border-zinc-600"
+                      }`}
+                    >
+                      {cat} <span className="opacity-75 tabular-nums">({cnt})</span>
+                    </button>
+                  );
+                })}
+              </div>
+              {Object.keys(groupedMarkets).length === 0 ? (
+                <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-6 text-center text-xs text-zinc-500">
+                  No markets currently active in {marketCatFilter}.
                 </div>
-              ))}
+              ) : (
+                Object.entries(groupedMarkets).map(([coin, list]) => {
+                  const catLabel = (list as any[])[0]?.category || "Other";
+                  return (
+                    <div key={coin} className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-4">
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-xs font-bold uppercase text-emerald-500">{coin}</span>
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-300">
+                          {catLabel}
+                        </span>
+                      </div>
+                      <div className="divide-y divide-zinc-200 dark:divide-zinc-800">
+                        {(list as any[]).map((m) => (
+                          <button
+                            key={m.ticker}
+                            onClick={() => setSelectedTicker(m.ticker)}
+                            className="w-full py-2.5 flex items-center justify-between gap-2 text-left hover:bg-zinc-50 dark:hover:bg-zinc-800/40 px-2 rounded-lg"
+                          >
+                            <div>
+                              <div className="text-sm font-semibold flex items-center gap-2">
+                                {m.title}
+                                {m.bot_holds && <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400">HOLDING</span>}
+                              </div>
+                              <div className="text-xs text-zinc-400 tabular-nums">{m.ticker} · Vol {m.volume.toLocaleString()}</div>
+                            </div>
+                            <div className="text-right tabular-nums">
+                              <div className="text-sm font-bold text-emerald-400">YES {fmtCents(m.yes_price)}</div>
+                              <div className="text-xs text-zinc-400">{m.is_live ? fmtCountdown(m.seconds_remaining) : (m.result ? `Settled ${m.result.toUpperCase()}` : "Closed")}</div>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
             </div>
           )}
 
@@ -954,13 +1000,68 @@ export default function App() {
           {/* PERFORMANCE */}
           {!selectedTicker && tab === "performance" && perfData && (
             <div className="space-y-4">
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 tabular-nums">
-                <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4"><div className="text-xs text-zinc-400">Taker P&L</div><div className="text-lg font-bold">{fmtUsd(perfData.execution_split.taker_pnl, true)}</div></div>
-                <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4"><div className="text-xs text-zinc-400">Maker P&L</div><div className="text-lg font-bold">{fmtUsd(perfData.execution_split.maker_pnl, true)}</div></div>
-                <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4"><div className="text-xs text-zinc-400">Taker Fees</div><div className="text-lg font-bold">{fmtUsd(perfData.execution_split.taker_fees)}</div></div>
-                <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4"><div className="text-xs text-zinc-400">Maker Fees</div><div className="text-lg font-bold">{fmtUsd(perfData.execution_split.maker_fees)}</div></div>
+              {/* Multi-Category Breakdown */}
+              <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-bold">Multi-Category Performance Breakdown</h2>
+                    <div className="text-[11px] text-zinc-400">Live market coverage, open exposure, fills, win rate, and realized P&amp;L by asset class</div>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-2.5 tabular-nums">
+                  {(perfData.by_category || []).map((c: any) => (
+                    <div key={c.category} className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-3">
+                      <div className="text-[11px] font-semibold text-zinc-400 truncate">{c.category}</div>
+                      <div className={`text-lg font-extrabold mt-0.5 ${c.pnl > 0 ? "text-emerald-400" : c.pnl < 0 ? "text-red-400" : "text-zinc-200"}`}>
+                        {fmtUsd(c.pnl, true)}
+                      </div>
+                      <div className="text-[10px] text-zinc-400 mt-1">
+                        {c.active_markets} live · {c.open_positions} open · {c.windows > 0 ? `${c.win_rate}% WR` : "0 settled"}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div className="overflow-x-auto text-xs tabular-nums">
+                  <table className="w-full text-left">
+                    <thead className="text-zinc-400 border-b border-zinc-200 dark:border-zinc-800">
+                      <tr>
+                        <th className="py-2">Category</th>
+                        <th className="text-right">Live Mkts</th>
+                        <th className="text-right">Open</th>
+                        <th className="text-right">Fills</th>
+                        <th className="text-right">Settled</th>
+                        <th className="text-right">Win Rate</th>
+                        <th className="text-right">Fees</th>
+                        <th className="text-right">Net P&amp;L</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800/60">
+                      {(perfData.by_category || []).map((c: any) => (
+                        <tr key={c.category}>
+                          <td className="py-2 font-semibold">{c.category}</td>
+                          <td className="text-right">{c.active_markets}</td>
+                          <td className="text-right">{c.open_positions}</td>
+                          <td className="text-right">{c.fills}</td>
+                          <td className="text-right">{c.windows}</td>
+                          <td className="text-right">{c.wins + c.losses > 0 ? `${c.win_rate}% (${c.wins}W/${c.losses}L)` : "—"}</td>
+                          <td className="text-right">{fmtUsd(c.fees)}</td>
+                          <td className={`text-right font-bold ${c.pnl > 0 ? "text-emerald-400" : c.pnl < 0 ? "text-red-400" : "text-zinc-300"}`}>
+                            {fmtUsd(c.pnl, true)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
-              <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4">
+
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 tabular-nums">
+                <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-4"><div className="text-xs text-zinc-400">Taker P&L</div><div className="text-lg font-bold">{fmtUsd(perfData.execution_split.taker_pnl, true)}</div></div>
+                <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-4"><div className="text-xs text-zinc-400">Maker P&L</div><div className="text-lg font-bold">{fmtUsd(perfData.execution_split.maker_pnl, true)}</div></div>
+                <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-4"><div className="text-xs text-zinc-400">Taker Fees</div><div className="text-lg font-bold">{fmtUsd(perfData.execution_split.taker_fees)}</div></div>
+                <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-4"><div className="text-xs text-zinc-400">Maker Fees</div><div className="text-lg font-bold">{fmtUsd(perfData.execution_split.maker_fees)}</div></div>
+              </div>
+              <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-4">
                 <div className="text-xs font-semibold text-zinc-400 mb-2">P&L by Hour of Day (UTC)</div>
                 <div className="h-52">
                   <ResponsiveContainer width="100%" height="100%">
