@@ -51,6 +51,9 @@ class MarketInput:
     maker_sell_no_fill_prob: float = 0.0
     adverse_selection_delta: float = 0.015
     seconds_remaining: float = 900.0
+    event_ticker: str = ""
+    strike_type: str = "greater_or_equal"
+    kappa: float | None = None
 
 
 def horizon_velocity_multiplier(seconds_remaining: float) -> float:
@@ -81,6 +84,7 @@ class CandidateAction:
     estimated: bool = False
     legs: list[dict[str, str]] = field(default_factory=list)
     seconds_remaining: float = 900.0
+    kappa: float | None = None
 
 
 @dataclass
@@ -254,6 +258,7 @@ def solve_joint_log_growth(
                         fee_type=mk.fee_type,
                         fee_multiplier=mk.fee_multiplier,
                         seconds_remaining=mk.seconds_remaining,
+                        kappa=mk.kappa,
                     )
                 )
 
@@ -279,6 +284,7 @@ def solve_joint_log_growth(
                         fee_type=mk.fee_type,
                         fee_multiplier=mk.fee_multiplier,
                         seconds_remaining=mk.seconds_remaining,
+                        kappa=mk.kappa,
                     )
                 )
 
@@ -353,6 +359,7 @@ def solve_joint_log_growth(
                     cash_per_unit=cost_u,
                     payoff_vec=payoff_if_filled,
                     seconds_remaining=mk.seconds_remaining,
+                    kappa=mk.kappa,
                 )
             )
 
@@ -377,6 +384,7 @@ def solve_joint_log_growth(
                     cash_per_unit=cost_u,
                     payoff_vec=payoff_if_filled,
                     seconds_remaining=mk.seconds_remaining,
+                    kappa=mk.kappa,
                 )
             )
 
@@ -494,14 +502,15 @@ def solve_joint_log_growth(
     )
 
     x_opt = np.maximum(0.0, res.x) if res.success or (-res.fun > base_obj) else x0
-    # Apply Appetite Bandit multiplier κ and Time-Adjusted Kelly velocity factor ONLY to risk-adding buys;
-    # never throttle early cash-outs (sells)!
-    k_mult = float(max(0.05, kappa))
+    # Apply Appetite Bandit multiplier κ (per-category when provided) and Time-Adjusted Kelly velocity factor
+    # ONLY to risk-adding buys; never throttle early cash-outs (sells)!
+    default_k = float(max(0.05, kappa))
     x_scaled = np.empty_like(x_opt)
     for i, a in enumerate(active_actions):
         if a.action == "sell":
             q_i = x_opt[i]
         else:
+            k_mult = float(max(0.05, a.kappa)) if a.kappa is not None else default_k
             v_mult = horizon_velocity_multiplier(a.seconds_remaining)
             q_i = x_opt[i] * k_mult * v_mult
         x_scaled[i] = min(q_i, a.max_qty)
@@ -524,19 +533,25 @@ def solve_joint_log_growth(
             scale *= 0.5
         w_after = w0 + P @ x_scaled
 
-    # Filter out any dust/taker action whose exact rounded Kalshi fee destroys its marginal log-growth gain
+    # Enforce Kalshi's discrete integer contracts (>= 1) to eliminate 0.01-contract dust churn and
+    # repeating sub-contract taker nibbling; allow full closeout of any legacy fractional <1.0 held position.
     selected: list[tuple[CandidateAction, float]] = []
     kept_x = np.zeros_like(x_scaled)
     for idx, (a, qty) in enumerate(zip(active_actions, x_scaled)):
-        q_round = round(float(qty), 2)
-        if q_round < 0.01:
-            continue
+        if a.action == "sell" and a.max_qty < 1.0 and qty >= a.max_qty * 0.9:
+            q_round = round(float(a.max_qty), 2)
+            if q_round < 0.01:
+                continue
+        else:
+            q_round = float(int(math.floor(float(qty) + 1e-9)))
+            if q_round < 1.0:
+                continue
         if a.order_type == "taker":
             exact_fee = calculate_fee(q_round, a.price, fee_type=a.fee_type, fee_multiplier=a.fee_multiplier, is_maker=False)
             smooth_fee = q_round * _marginal_taker_fee_per_contract(a.price, a.fee_multiplier, a.fee_type)
             extra_rounding_fee = max(0.0, exact_fee - smooth_fee)
             w_with = w0 + P[:, idx] * q_round - extra_rounding_fee
-            if np.any(w_with <= 1e-6) or float(np.mean(np.log(w_with))) <= base_obj:
+            if np.any(w_with <= 1e-6) or float(np.mean(np.log(w_with))) <= base_obj + 1e-6:
                 continue
         kept_x[idx] = q_round
         selected.append((a, q_round))

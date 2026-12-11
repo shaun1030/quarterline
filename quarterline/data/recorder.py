@@ -50,6 +50,7 @@ class MarketRecorder:
         self.active_markets: dict[str, dict[str, Any]] = {}
         self.latest_books: dict[str, ParsedOrderbook] = {}
         self._last_poll_ts: dict[str, float] = {}
+        self._poll_count: dict[str, int] = {}
         self._last_trade_ts: dict[str, int] = {}
         self._seen_trade_ids: set[str] = set()
         self._pending_settlement: dict[str, dict[str, Any]] = {}
@@ -134,12 +135,14 @@ class MarketRecorder:
                         obj.floor_strike = m["floor_strike"]
 
     async def poll_due_markets(self) -> tuple[list[ParsedOrderbook], list[dict[str, Any]]]:
-        """Adaptively poll markets: 5s early, 1s in final 2 minutes."""
+        """Horizon-adaptive staggered polling to stay well under Kalshi public REST rate limits."""
         now_mono = time.monotonic()
         now_utc = datetime.now(timezone.utc)
-        due_tickers: list[str] = []
+        due_tickers: list[tuple[str, float]] = []
 
-        for tkr, m in list(self.active_markets.items()):
+        active_items = list(self.active_markets.items())
+        n_active = max(1, len(active_items))
+        for idx, (tkr, m) in enumerate(active_items):
             close_dt: datetime = m["close_time"]
             rem = (close_dt - now_utc).total_seconds()
             if rem <= 0:
@@ -147,32 +150,52 @@ class MarketRecorder:
                 self.active_markets.pop(tkr, None)
                 continue
             if rem <= settings.late_window_threshold_seconds:
-                interval = settings.poll_interval_late_seconds
+                interval = max(1.5, settings.poll_interval_late_seconds)
             elif rem <= settings.long_window_threshold_seconds:
-                interval = settings.poll_interval_early_seconds
+                interval = max(8.0, settings.poll_interval_early_seconds)
+            elif rem <= 14400.0:
+                interval = max(45.0, settings.poll_interval_long_seconds)
             else:
-                interval = settings.poll_interval_long_seconds
-            if (now_mono - self._last_poll_ts.get(tkr, 0.0)) >= interval:
-                due_tickers.append(tkr)
+                # 4h–48h weather/financials markets: poll every 120s instead of 30s to eliminate 429 storms
+                interval = max(120.0, settings.poll_interval_long_seconds * 4.0)
+
+            # Stagger first poll of newly discovered long-horizon markets across the interval
+            # so 57 markets never fire in a single synchronized thundering herd.
+            if tkr not in self._last_poll_ts:
+                if rem > settings.long_window_threshold_seconds:
+                    stagger_offset = (idx / float(n_active)) * min(interval, 60.0)
+                    self._last_poll_ts[tkr] = now_mono - interval + stagger_offset
+                else:
+                    self._last_poll_ts[tkr] = 0.0
+
+            if (now_mono - self._last_poll_ts[tkr]) >= interval:
+                due_tickers.append((tkr, rem))
                 self._last_poll_ts[tkr] = now_mono
 
         if not due_tickers:
             return [], []
 
-        async def _poll_one(tkr: str) -> tuple[ParsedOrderbook | None, list[dict[str, Any]], dict[str, Any] | None]:
+        async def _poll_one(tkr: str, rem: float) -> tuple[ParsedOrderbook | None, list[dict[str, Any]], dict[str, Any] | None]:
             try:
-                min_ts = self._last_trade_ts.get(tkr)
-                # Poll orderbook + trades only (skip redundant get_market on every 1s tick to stay well under rate limits)
-                ob, trades = await asyncio.gather(
-                    self.kalshi.get_orderbook(tkr),
-                    self.kalshi.get_trades(tkr, limit=50, min_ts=min_ts),
-                )
+                cnt = self._poll_count.get(tkr, 0) + 1
+                self._poll_count[tkr] = cnt
+                # On quiet long-horizon markets (>30m left), fetch public trades every 3rd poll
+                fetch_trades = (rem <= settings.long_window_threshold_seconds) or (cnt % 3 == 1)
+                if fetch_trades:
+                    min_ts = self._last_trade_ts.get(tkr)
+                    ob, trades = await asyncio.gather(
+                        self.kalshi.get_orderbook(tkr),
+                        self.kalshi.get_trades(tkr, limit=50, min_ts=min_ts),
+                    )
+                else:
+                    ob = await self.kalshi.get_orderbook(tkr)
+                    trades = []
                 return ob, trades, self.active_markets.get(tkr)
             except Exception as exc:
                 logger.warning("Poll error for %s: %s", tkr, exc)
                 return None, [], None
 
-        results = await asyncio.gather(*[_poll_one(t) for t in due_tickers])
+        results = await asyncio.gather(*[_poll_one(t, r) for t, r in due_tickers])
 
         books_out: list[ParsedOrderbook] = []
         new_trades_out: list[dict[str, Any]] = []

@@ -15,6 +15,98 @@ interface LiveEquityChartProps {
   windowMs?: number;
 }
 
+/**
+ * Draws a smooth C1-continuous curve through points using quadratic midpoint Bezier segments
+ * so there are never sharp corners or jagged spikes.
+ */
+function traceSmoothCurve(
+  ctx: CanvasRenderingContext2D,
+  coords: Array<{ x: number; y: number }>,
+  moveToFirst: boolean
+) {
+  if (coords.length === 0) return;
+  if (moveToFirst) {
+    ctx.moveTo(coords[0].x, coords[0].y);
+  } else {
+    ctx.lineTo(coords[0].x, coords[0].y);
+  }
+  if (coords.length === 1) return;
+  if (coords.length === 2) {
+    ctx.lineTo(coords[1].x, coords[1].y);
+    return;
+  }
+  for (let i = 1; i < coords.length - 1; i++) {
+    const midX = (coords[i].x + coords[i + 1].x) * 0.5;
+    const midY = (coords[i].y + coords[i + 1].y) * 0.5;
+    ctx.quadraticCurveTo(coords[i].x, coords[i].y, midX, midY);
+  }
+  const last = coords[coords.length - 1];
+  ctx.lineTo(last.x, last.y);
+}
+
+/**
+ * Resample an irregular historical point array onto an even time grid and apply a light
+ * low-pass pass so any historical step jumps render as smooth ramps rather than vertical cliffs.
+ */
+function buildSmoothSeedTrail(
+  raw: LivePoint[],
+  includeCombos: boolean,
+  startMs: number,
+  nowMs: number,
+  fallbackVal: number,
+  stepMs = 500
+): Array<{ t: number; v: number }> {
+  const getV = (pt: LivePoint) => (includeCombos ? pt.equity_all : pt.equity_singles);
+  const sorted = raw
+    .map((pt) => ({ t: pt.tsMs, v: getV(pt) }))
+    .filter((pt) => Number.isFinite(pt.t) && Number.isFinite(pt.v))
+    .sort((a, b) => a.t - b.t);
+
+  if (sorted.length === 0) {
+    const out: Array<{ t: number; v: number }> = [];
+    for (let t = startMs; t <= nowMs; t += stepMs) {
+      out.push({ t, v: fallbackVal });
+    }
+    return out;
+  }
+
+  // Sample onto uniform grid with linear lookup
+  const grid: Array<{ t: number; v: number }> = [];
+  let idx = 0;
+  for (let t = startMs; t <= nowMs; t += stepMs) {
+    while (idx + 1 < sorted.length && sorted[idx + 1].t <= t) {
+      idx++;
+    }
+    let val: number;
+    if (t <= sorted[0].t) {
+      val = sorted[0].v;
+    } else if (idx + 1 >= sorted.length) {
+      val = sorted[sorted.length - 1].v;
+    } else {
+      const p0 = sorted[idx];
+      const p1 = sorted[idx + 1];
+      const frac = (t - p0.t) / Math.max(1, p1.t - p0.t);
+      val = p0.v + (p1.v - p0.v) * Math.max(0, Math.min(1, frac));
+    }
+    grid.push({ t, v: val });
+  }
+
+  // Forward-backward exponential smoothing (zero phase lag, eliminates sharp vertical cliffs)
+  const alpha = 0.24;
+  const fwd = new Array<number>(grid.length);
+  fwd[0] = grid[0].v;
+  for (let i = 1; i < grid.length; i++) {
+    fwd[i] = fwd[i - 1] + (grid[i].v - fwd[i - 1]) * alpha;
+  }
+  const smooth = new Array<number>(grid.length);
+  smooth[grid.length - 1] = fwd[grid.length - 1];
+  for (let i = grid.length - 2; i >= 0; i--) {
+    smooth[i] = smooth[i + 1] + (fwd[i] - smooth[i + 1]) * alpha;
+  }
+
+  return grid.map((g, i) => ({ t: g.t, v: smooth[i] }));
+}
+
 export default function LiveEquityChart({
   points,
   currentValue,
@@ -28,10 +120,18 @@ export default function LiveEquityChart({
   // Mutable refs so the 60 FPS animation loop runs with zero React re-renders
   const pointsRef = useRef<LivePoint[]>(points);
   const targetValRef = useRef<number>(currentValue);
-  const displayValRef = useRef<number>(currentValue);
   const includeCombosRef = useRef<boolean>(includeCombos);
   const isUpRef = useRef<boolean>(isUp);
   const windowMsRef = useRef<number>(windowMs);
+
+  // Critically-damped spring state for buttery-smooth vertical rises & descents (zero overshoot, C1 smooth)
+  const displayValRef = useRef<number>(currentValue);
+  const velRef = useRef<number>(0);
+
+  // Internal high-rate smoothed trail that actually records the eased curve over time
+  const smoothTrailRef = useRef<Array<{ t: number; v: number }>>([]);
+  const trailSeededRef = useRef<boolean>(false);
+  const lastSampleMsRef = useRef<number>(0);
 
   // Smoothly eased Y-axis bounds
   const yMinRef = useRef<number | null>(null);
@@ -42,6 +142,23 @@ export default function LiveEquityChart({
 
   useEffect(() => {
     pointsRef.current = points;
+    // Seed the internal smooth trail once when initial history arrives
+    if (!trailSeededRef.current && points.length > 0) {
+      const now = Date.now();
+      const seeded = buildSmoothSeedTrail(
+        points,
+        includeCombosRef.current,
+        now - windowMsRef.current,
+        now,
+        targetValRef.current
+      );
+      smoothTrailRef.current = seeded;
+      const lastV = seeded.length > 0 ? seeded[seeded.length - 1].v : targetValRef.current;
+      displayValRef.current = lastV;
+      velRef.current = 0;
+      lastSampleMsRef.current = now;
+      trailSeededRef.current = true;
+    }
   }, [points]);
 
   useEffect(() => {
@@ -50,11 +167,23 @@ export default function LiveEquityChart({
 
   useEffect(() => {
     includeCombosRef.current = includeCombos;
-    // Snap eased display value immediately when toggling Singles vs All
-    displayValRef.current = currentValue;
+    // Re-seed trail cleanly when toggling Singles vs All
+    const now = Date.now();
+    const seeded = buildSmoothSeedTrail(
+      pointsRef.current,
+      includeCombos,
+      now - windowMsRef.current,
+      now,
+      targetValRef.current
+    );
+    smoothTrailRef.current = seeded;
+    displayValRef.current = seeded.length > 0 ? seeded[seeded.length - 1].v : targetValRef.current;
+    velRef.current = 0;
+    lastSampleMsRef.current = now;
+    trailSeededRef.current = seeded.length > 0;
     yMinRef.current = null;
     yMaxRef.current = null;
-  }, [includeCombos, currentValue]);
+  }, [includeCombos]);
 
   useEffect(() => {
     isUpRef.current = isUp;
@@ -91,11 +220,8 @@ export default function LiveEquityChart({
     let rafId = 0;
     let lastFrameMs = performance.now();
 
-    const getVal = (pt: LivePoint) =>
-      includeCombosRef.current ? pt.equity_all : pt.equity_singles;
-
     const draw = (frameMs: number) => {
-      const dt = Math.min(0.1, Math.max(0.001, (frameMs - lastFrameMs) / 1000));
+      const dt = Math.min(0.05, Math.max(0.001, (frameMs - lastFrameMs) / 1000));
       lastFrameMs = frameMs;
 
       const ctx = canvas.getContext("2d");
@@ -108,36 +234,55 @@ export default function LiveEquityChart({
       const winMs = windowMsRef.current;
       const startMs = now - winMs;
 
-      // Smoothly ease the leading edge Y value toward the latest SSE target
+      // Critically-damped spring (zeta = 1.0, omega = 2.4 rad/s) => smooth glide over ~1.4s with zero overshoot
       const targetVal = targetValRef.current;
-      const alphaVal = 1 - Math.exp(-dt * 10);
-      displayValRef.current += (targetVal - displayValRef.current) * alphaVal;
-      if (Math.abs(targetVal - displayValRef.current) < 0.0005) {
-        displayValRef.current = targetVal;
-      }
+      const omega = 2.4;
+      const xDiff = displayValRef.current - targetVal;
+      const expTerm = Math.exp(-omega * dt);
+      const nextVal = targetVal + (xDiff + (velRef.current + omega * xDiff) * dt) * expTerm;
+      const nextVel = (velRef.current - omega * (velRef.current + omega * xDiff) * dt) * expTerm;
+      displayValRef.current = Math.abs(nextVal - targetVal) < 0.0002 && Math.abs(nextVel) < 0.001 ? targetVal : nextVal;
+      velRef.current = displayValRef.current === targetVal ? 0 : nextVel;
       const liveVal = displayValRef.current;
 
-      // Build visible series: interpolate exact value at left edge `startMs`, include in-window points, end at `(now, liveVal)`
-      const raw = pointsRef.current;
-      const visible: Array<{ t: number; v: number }> = [];
+      // Lazily seed trail if no initial points were passed yet
+      const trail = smoothTrailRef.current;
+      if (trail.length === 0) {
+        trail.push({ t: startMs, v: liveVal });
+        trail.push({ t: now, v: liveVal });
+        lastSampleMsRef.current = now;
+      } else if (now - lastSampleMsRef.current >= 90) {
+        // Record the smoothly-damped value into the rolling trail (~11 Hz) so the rendered curve
+        // preserves the gentle S-curve rise/descent instead of snapping to sharp step jumps
+        trail.push({ t: now, v: liveVal });
+        lastSampleMsRef.current = now;
+        const pruneBefore = startMs - 4000;
+        let drop = 0;
+        while (drop + 1 < trail.length && trail[drop + 1].t < pruneBefore) {
+          drop++;
+        }
+        if (drop > 0) {
+          trail.splice(0, drop);
+        }
+      }
 
+      // Build visible series: interpolate exact value at left edge `startMs`, include in-window trail, end at `(now, liveVal)`
+      const visible: Array<{ t: number; v: number }> = [];
       let lastBefore: { t: number; v: number } | null = null;
-      for (let i = 0; i < raw.length; i++) {
-        const t = raw[i].tsMs;
-        const v = getVal(raw[i]);
-        if (t <= startMs) {
-          lastBefore = { t, v };
-        } else if (t < now) {
+      for (let i = 0; i < trail.length; i++) {
+        const pt = trail[i];
+        if (pt.t <= startMs) {
+          lastBefore = pt;
+        } else if (pt.t < now) {
           if (visible.length === 0) {
             if (lastBefore) {
-              // Exact linear interpolation at the left edge so the line enters seamlessly
-              const frac = (startMs - lastBefore.t) / Math.max(1, t - lastBefore.t);
-              visible.push({ t: startMs, v: lastBefore.v + (v - lastBefore.v) * frac });
+              const frac = (startMs - lastBefore.t) / Math.max(1, pt.t - lastBefore.t);
+              visible.push({ t: startMs, v: lastBefore.v + (pt.v - lastBefore.v) * frac });
             } else {
-              visible.push({ t: startMs, v });
+              visible.push({ t: startMs, v: pt.v });
             }
           }
-          visible.push({ t, v });
+          visible.push(pt);
         }
       }
       if (visible.length === 0) {
@@ -146,7 +291,7 @@ export default function LiveEquityChart({
       }
       visible.push({ t: now, v: liveVal });
 
-      // Compute target Y bounds and ease them smoothly so axis scaling never snaps abruptly
+      // Compute target Y bounds and ease them gently so axis scaling never jolts vertically
       let minV = liveVal;
       let maxV = liveVal;
       for (let i = 0; i < visible.length; i++) {
@@ -155,7 +300,7 @@ export default function LiveEquityChart({
         if (v > maxV) maxV = v;
       }
       const span = maxV - minV;
-      const pad = span < 0.05 ? 1.5 : Math.max(0.75, span * 0.22);
+      const pad = span < 0.1 ? 1.5 : Math.max(0.85, span * 0.25);
       const targetMin = minV - pad;
       const targetMax = maxV + pad;
 
@@ -163,7 +308,7 @@ export default function LiveEquityChart({
         yMinRef.current = targetMin;
         yMaxRef.current = targetMax;
       } else {
-        const alphaY = 1 - Math.exp(-dt * 7);
+        const alphaY = 1 - Math.exp(-dt * 2.5);
         yMinRef.current += (targetMin - yMinRef.current) * alphaY;
         yMaxRef.current += (targetMax - yMaxRef.current) * alphaY;
       }
@@ -219,7 +364,6 @@ export default function LiveEquityChart({
       for (let t = firstTickMs; t <= now; t += tickStepMs) {
         const x = xOf(t);
         if (x < padLeft + 24 || x > padLeft + plotW - 12) continue;
-        // Faint vertical guide
         ctx.strokeStyle = "rgba(113, 113, 122, 0.08)";
         ctx.lineWidth = 1;
         ctx.beginPath();
@@ -251,13 +395,12 @@ export default function LiveEquityChart({
         ctx.restore();
       }
 
-      // Clip plot region for line & area gradient fill
+      // Clip plot region for smooth curve & area gradient fill
       ctx.save();
       ctx.beginPath();
       ctx.rect(padLeft, padTop - 4, plotW + 2, plotH + 8);
       ctx.clip();
 
-      // Build polyline path
       const coords = visible.map((pt) => ({ x: xOf(pt.t), y: yOf(pt.v) }));
 
       // Area fill gradient
@@ -267,21 +410,15 @@ export default function LiveEquityChart({
 
       ctx.beginPath();
       ctx.moveTo(coords[0].x, padTop + plotH);
-      ctx.lineTo(coords[0].x, coords[0].y);
-      for (let i = 1; i < coords.length; i++) {
-        ctx.lineTo(coords[i].x, coords[i].y);
-      }
+      traceSmoothCurve(ctx, coords, false);
       ctx.lineTo(coords[coords.length - 1].x, padTop + plotH);
       ctx.closePath();
       ctx.fillStyle = grad;
       ctx.fill();
 
-      // Main crisp line
+      // Main smooth Bezier curve
       ctx.beginPath();
-      ctx.moveTo(coords[0].x, coords[0].y);
-      for (let i = 1; i < coords.length; i++) {
-        ctx.lineTo(coords[i].x, coords[i].y);
-      }
+      traceSmoothCurve(ctx, coords, true);
       ctx.strokeStyle = strokeColor;
       ctx.lineWidth = 2.25;
       ctx.lineJoin = "round";
@@ -291,7 +428,7 @@ export default function LiveEquityChart({
 
       // Leading-edge 60 FPS pulsing beacon + right-edge live value pill
       const lead = coords[coords.length - 1];
-      const pulsePhase = (frameMs % 1600) / 1600; // 0..1 smooth cycle
+      const pulsePhase = (frameMs % 1600) / 1600;
       const haloR = 4.5 + pulsePhase * 11;
       const haloAlpha = (1 - pulsePhase) * 0.45;
 
@@ -330,7 +467,6 @@ export default function LiveEquityChart({
       const hx = hoverXRef.current;
       if (hx !== null && hx >= padLeft && hx <= padLeft + plotW) {
         const hoverT = startMs + ((hx - padLeft) / plotW) * winMs;
-        // Interpolate value at hoverT
         let hv = visible[visible.length - 1].v;
         for (let i = 1; i < visible.length; i++) {
           if (visible[i].t >= hoverT) {
@@ -343,7 +479,6 @@ export default function LiveEquityChart({
         }
         const hy = yOf(hv);
 
-        // Crosshair vertical line
         ctx.save();
         ctx.strokeStyle = "rgba(161, 161, 170, 0.45)";
         ctx.setLineDash([3, 3]);
@@ -354,7 +489,6 @@ export default function LiveEquityChart({
         ctx.stroke();
         ctx.restore();
 
-        // Highlight dot
         ctx.beginPath();
         ctx.arc(hx, hy, 4.5, 0, Math.PI * 2);
         ctx.fillStyle = strokeColor;
@@ -363,7 +497,6 @@ export default function LiveEquityChart({
         ctx.strokeStyle = "#ffffff";
         ctx.stroke();
 
-        // Tooltip card
         const timeStr = new Date(hoverT).toLocaleTimeString([], {
           hour: "numeric",
           minute: "2-digit",

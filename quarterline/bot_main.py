@@ -393,9 +393,14 @@ class QuarterlineBot:
                 rem = (ct - now).total_seconds()
                 if rem <= 1.0:
                     continue
-                # Horizon-aware orderbook freshness gate: strict 6s for fast 15m books, 45s for 30s-polled daily markets
+                # Horizon-aware orderbook freshness gate matching staggered adaptive polling
                 ob_age_s = (now - ob.ts).total_seconds()
-                max_ob_age = 6.0 if rem <= 900.0 else 45.0
+                if rem <= 900.0:
+                    max_ob_age = 8.0
+                elif rem <= 14400.0:
+                    max_ob_age = 75.0
+                else:
+                    max_ob_age = 180.0
                 if ob_age_s > max_ob_age:
                     continue
                 self._window_start_equity.setdefault(
@@ -418,6 +423,7 @@ class QuarterlineBot:
                         strike_type=m.get("strike_type", "between"),
                         floor_strike=m.get("floor_strike"),
                         cap_strike=m.get("cap_strike"),
+                        seconds_remaining=rem,
                     )
                     if w_est is not None:
                         ext_p = w_est.p_model

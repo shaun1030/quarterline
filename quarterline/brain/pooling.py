@@ -83,6 +83,14 @@ class FTRLLogOddsPooler:
         w = self._current_weights()
         return {name: float(w[i]) for i, name in enumerate(FEATURE_NAMES)}
 
+    def enable_model_prior(self) -> None:
+        """Upgrade a cold-start microstructure_only pooler when its external model feed comes online."""
+        if not self.microstructure_only:
+            return
+        self.microstructure_only = False
+        self.w_prior[1] = 0.40
+        self.w_prior[2] = 0.60
+
     def build_vector(
         self,
         *,
@@ -97,9 +105,11 @@ class FTRLLogOddsPooler:
         btc_ret5: float = 0.0,
         btc_ret30: float = 0.0,
         spread_change: float = 0.0,
+        use_model: bool | None = None,
     ) -> np.ndarray:
-        lm = logit(p_model) if not self.microstructure_only else 0.0
+        model_active = (not self.microstructure_only) if use_model is None else bool(use_model)
         lk = logit(p_mkt)
+        lm = logit(p_model) if model_active else (0.0 if self.microstructure_only else lk)
         age_frac = max(0.0, min(1.0, (900.0 - seconds_remaining) / 900.0))
         f_r = age_frac * (lm - lk)
         return np.array(

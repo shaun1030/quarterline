@@ -132,6 +132,7 @@ def ensemble_bracket_probability(
     strike_type: str,
     floor_strike: float | None,
     cap_strike: float | None,
+    seconds_remaining: float = 43200.0,
 ) -> tuple[float, float, float]:
     """Compute kernel-smoothed ensemble probability for an integer-rounded NWS temperature bracket.
 
@@ -143,9 +144,10 @@ def ensemble_bracket_probability(
       - `less` < b covers integer values <= b - 1 -> (-inf, b - 0.5]
       - `less_or_equal` <= b -> (-inf, b + 0.5]
 
-    Uses a Gaussian kernel density mixture over all ensemble members with Silverman/floor bandwidth
-    sigma_bw = max(0.85°F, 0.35 * std(members)) to account for station microclimate & model bias
-    so tail probabilities are well-calibrated and never collapse to 0 or 1.
+    Convolves the 30-member GFS ensemble with horizon-scaled NWS station RMSE
+    sigma_station(tau) = sqrt(0.85^2 + 6.0 * min(2.5, tau / 86400)) (~2.6°F at 24h out,
+    shrinking to 0.85°F near settlement) so underdispersed ensemble runs never emit
+    extreme 99.6%/0.4% logits that hijack the market prior.
     """
     arr = np.array([x for x in members if math.isfinite(x)], dtype=float)
     if arr.size == 0:
@@ -153,8 +155,9 @@ def ensemble_bracket_probability(
 
     mean_t = float(np.mean(arr))
     std_t = float(np.std(arr))
-    # Minimum kernel bandwidth of 0.85°F reflects NWS airport observation vs GFS gridpoint uncertainty
-    bw = max(0.85, 0.35 * std_t)
+    horizon_days = max(0.0, min(2.5, float(seconds_remaining) / 86400.0))
+    sigma_station = math.sqrt(0.85 * 0.85 + 6.0 * horizon_days)
+    bw = math.sqrt(sigma_station * sigma_station + (0.35 * std_t) ** 2)
 
     st = (strike_type or "between").lower()
     if st == "between" and floor_strike is not None and cap_strike is not None:
@@ -258,6 +261,7 @@ class WeatherEnsembleFeed:
         strike_type: str,
         floor_strike: float | None,
         cap_strike: float | None,
+        seconds_remaining: float = 43200.0,
     ) -> WeatherBracketEstimate | None:
         parsed = parse_weather_series(series_ticker)
         if parsed is None:
@@ -281,9 +285,13 @@ class WeatherEnsembleFeed:
             strike_type=strike_type,
             floor_strike=floor_strike,
             cap_strike=cap_strike,
+            seconds_remaining=seconds_remaining,
         )
-        # Effective sample size scales with ensemble count (30 members) and tight ensemble agreement
-        n_eff = float(min(45.0, max(12.0, len(members) * (2.2 / max(1.0, std_t)))))
+        # Horizon-calibrated effective sample size: reflects real station forecast uncertainty
+        horizon_days = max(0.0, min(2.5, float(seconds_remaining) / 86400.0))
+        sigma_station = math.sqrt(0.85 * 0.85 + 6.0 * horizon_days)
+        total_std = math.sqrt(std_t * std_t + sigma_station * sigma_station)
+        n_eff = float(min(30.0, max(8.0, len(members) * (1.2 / max(1.2, total_std)))))
         return WeatherBracketEstimate(
             p_model=p,
             n_eff=n_eff,

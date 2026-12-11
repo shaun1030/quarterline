@@ -56,8 +56,8 @@ def test_weather_ensemble_partition_sums_to_one():
         for st, fl, cp in brackets
     ]
     assert abs(sum(probs) - 1.0) < 0.02
-    # Center brackets 71-72 and 73-74 should hold the majority of probability mass
-    assert probs[2] + probs[3] > 0.65
+    # Center brackets 71-72 and 73-74 should hold the majority of probability mass (accounting for 12h station RMSE)
+    assert probs[2] + probs[3] > 0.55
 
 
 def test_structural_arb_mutually_exclusive_sum():
@@ -247,4 +247,104 @@ def test_api_category_classification():
     assert _classify_category("KXETH15M") == "Crypto (15m)"
     sm = SeriesMeta(series_ticker="CUSTOM1", model_mode="weather_ensemble")
     assert _classify_category("CUSTOM1", sm) == "Weather"
+
+
+def test_weather_horizon_station_rmse_prevents_extreme_logits():
+    # Tightly clustered GFS ensemble at 33°F 24h before settlement should NOT emit 99.6% for >30°F
+    members = [33.0 + 0.05 * (i - 15) for i in range(30)]
+    p_24h, _, _ = ensemble_bracket_probability(
+        members, strike_type="greater", floor_strike=30.0, cap_strike=None, seconds_remaining=86400.0
+    )
+    p_1h, _, _ = ensemble_bracket_probability(
+        members, strike_type="greater", floor_strike=30.0, cap_strike=None, seconds_remaining=3600.0
+    )
+    # 24h out has ~2.6°F station RMSE so P(>30) is realistic (~0.75-0.90), NOT 0.996
+    assert 0.70 < p_24h < 0.92
+    # Closer to settlement (1h out), certainty increases naturally
+    assert p_1h > p_24h
+
+
+def test_mutually_exclusive_same_event_correlation_is_negative():
+    brain = QuarterlineBrain(starting_bankroll=500.0, num_scenarios=400)
+    m1 = MarketInput(
+        ticker="KXHIGHCHI-26DEC11-B41.5",
+        series_ticker="KXHIGHCHI",
+        coin="CHI",
+        p_star=0.30,
+        n_eff=20.0,
+        yes_ask=0.25, yes_ask_depth=100, no_ask=0.77, no_ask_depth=100,
+        yes_bid=0.23, yes_bid_depth=100, no_bid=0.75, no_bid_depth=100,
+        event_ticker="KXHIGHCHI-26DEC11",
+        strike_type="between",
+    )
+    m2 = MarketInput(
+        ticker="KXHIGHCHI-26DEC11-B45.5",
+        series_ticker="KXHIGHCHI",
+        coin="CHI",
+        p_star=0.25,
+        n_eff=20.0,
+        yes_ask=0.20, yes_ask_depth=100, no_ask=0.82, no_ask_depth=100,
+        yes_bid=0.18, yes_bid_depth=100, no_bid=0.80, no_bid_depth=100,
+        event_ticker="KXHIGHCHI-26DEC11",
+        strike_type="between",
+    )
+    m3 = MarketInput(
+        ticker="KXLOWTCHI-26DEC11-B29.5",
+        series_ticker="KXLOWTCHI",
+        coin="CHI",
+        p_star=0.35,
+        n_eff=20.0,
+        yes_ask=0.35, yes_ask_depth=100, no_ask=0.67, no_ask_depth=100,
+        yes_bid=0.33, yes_bid_depth=100, no_bid=0.65, no_bid_depth=100,
+        event_ticker="KXLOWTCHI-26DEC11",
+        strike_type="between",
+    )
+    corr = brain.estimate_market_correlation_matrix([m1, m2, m3])
+    # Same-event mutually exclusive brackets MUST have negative correlation (fixes fake-hedge bug)
+    assert corr[0, 1] < -0.10
+    # Same-city high vs low temp is moderately positive (0.50), not +0.99
+    assert corr[0, 2] == pytest.approx(0.50)
+
+
+def test_pooler_upgrades_from_cold_start_microstructure_only():
+    brain = QuarterlineBrain(starting_bankroll=500.0, num_scenarios=400)
+    # Tick 1: external sports feed temporarily missing -> initialized microstructure_only=True
+    p1 = brain._get_pooler("KXNBAGAME", microstructure_only=True)
+    assert p1.microstructure_only is True
+    assert p1.weights["logit_model"] == pytest.approx(0.0)
+    # Tick 2: external sports feed comes online -> upgrades in-place to w_model=0.40
+    p2 = brain._get_pooler("KXNBAGAME", microstructure_only=False)
+    assert p2 is p1
+    assert p2.microstructure_only is False
+    assert p2.weights["logit_model"] == pytest.approx(0.40)
+
+
+def test_bandit_category_isolation_and_integer_contracts():
+    from quarterline.brain.bandit import AppetiteBandit
+
+    bandit = AppetiteBandit(starting_bankroll=500.0)
+    # Legacy 15m crypto wins must NOT push Weather above warmup kappa=0.25
+    for _ in range(15):
+        bandit.update_all_shadows(0.04, 0.25, category="Crypto (15m)")
+    bandit.choose_kappa(category="Crypto (15m)")
+    assert bandit.get_kappa_for_series("KXBTC15M") >= 0.50
+    assert bandit.get_kappa_for_series("KXHIGHCHI") == pytest.approx(0.25)
+    assert bandit.get_kappa_for_series("KXNBAGAME") == pytest.approx(0.25)
+
+    # Optimizer must output discrete integer contracts (>= 1)
+    mk = MarketInput(
+        ticker="KXHIGHCHI-26DEC11-B41.5",
+        series_ticker="KXHIGHCHI",
+        coin="CHI",
+        p_star=0.72,
+        n_eff=25.0,
+        yes_ask=0.52, yes_ask_depth=100, no_ask=0.50, no_ask_depth=100,
+        yes_bid=0.50, yes_bid_depth=100, no_bid=0.48, no_bid_depth=100,
+        kappa=0.25,
+    )
+    res = solve_joint_log_growth(cash=500.0, markets=[mk], corr_matrix=np.eye(1), kappa=1.0, num_scenarios=400, seed=7)
+    assert len(res.selected_actions) >= 1
+    for _, qty in res.selected_actions:
+        assert qty >= 1.0 and qty == int(qty)
+
 

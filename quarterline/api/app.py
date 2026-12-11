@@ -832,6 +832,28 @@ async def get_performance() -> dict[str, Any]:
 
     by_hour: dict[int, float] = {h: 0.0 for h in range(24)}
     taker_pnl, maker_pnl, taker_fees, maker_fees = 0.0, 0.0, 0.0, 0.0
+    # Track taker vs maker entry volume per ticker so settlement P&L is attributed accurately
+    entry_vol_by_ticker: dict[str, dict[str, float]] = {}
+
+    for f in fills:
+        entry = by_series.setdefault(f.series_ticker, {"pnl": 0.0, "log_growth": 0.0, "fees": 0.0, "windows": 0})
+        entry["fees"] += f.fee
+        ce = _cat_entry(f.series_ticker)
+        ce["fills"] += 1
+        ce["fees"] += f.fee
+        if f.action == "buy":
+            ev = entry_vol_by_ticker.setdefault(f.ticker, {"taker": 0.0, "maker": 0.0})
+            if f.execution_type in ("taker", "maker"):
+                ev[f.execution_type] += float(f.contracts or 0.0)
+        if f.action == "sell" and f.realized_pnl:
+            ce["pnl"] += f.realized_pnl
+            entry["pnl"] += f.realized_pnl
+        if f.execution_type == "taker":
+            taker_pnl += f.realized_pnl
+            taker_fees += f.fee
+        elif f.execution_type == "maker":
+            maker_pnl += f.realized_pnl
+            maker_fees += f.fee
 
     for s in setts:
         st = s.series_ticker
@@ -850,21 +872,13 @@ async def get_performance() -> dict[str, Any]:
         elif s.realized_pnl < 0:
             ce["losses"] += 1
 
-    for f in fills:
-        entry = by_series.setdefault(f.series_ticker, {"pnl": 0.0, "log_growth": 0.0, "fees": 0.0, "windows": 0})
-        entry["fees"] += f.fee
-        ce = _cat_entry(f.series_ticker)
-        ce["fills"] += 1
-        ce["fees"] += f.fee
-        if f.action == "sell" and f.realized_pnl:
-            ce["pnl"] += f.realized_pnl
-            entry["pnl"] += f.realized_pnl
-        if f.execution_type == "taker":
-            taker_pnl += f.realized_pnl
-            taker_fees += f.fee
-        elif f.execution_type == "maker":
-            maker_pnl += f.realized_pnl
-            maker_fees += f.fee
+        ev = entry_vol_by_ticker.get(s.ticker)
+        if ev and (ev["taker"] + ev["maker"]) > 0:
+            tot_v = ev["taker"] + ev["maker"]
+            taker_pnl += s.realized_pnl * (ev["taker"] / tot_v)
+            maker_pnl += s.realized_pnl * (ev["maker"] / tot_v)
+        elif s.realized_pnl != 0.0:
+            taker_pnl += s.realized_pnl
 
     ordered_cats = [c for c in CATEGORY_ORDER if c in by_category] + [c for c in by_category if c not in CATEGORY_ORDER]
     by_category_list = []

@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from quarterline.brain.bandit import AppetiteBandit
+from quarterline.brain.bandit import AppetiteBandit, classify_series_category
 from quarterline.brain.combos import ComboEstimator
 from quarterline.brain.desk import DeskEvaluation, SeniorQuantDesk
 from quarterline.brain.features import MarketFeatures, extract_market_features
@@ -134,6 +134,12 @@ class QuarterlineBrain:
             self.poolers[series_ticker] = FTRLLogOddsPooler(
                 series_ticker, microstructure_only=microstructure_only
             )
+        else:
+            pooler = self.poolers[series_ticker]
+            # Fix bootstrap deadlock: if external feed was missing on tick 1 but is now online,
+            # upgrade the cold-start pooler so w_model is never permanently stuck at 0.0.
+            if not microstructure_only and pooler.microstructure_only and pooler.n_windows_trained == 0:
+                pooler.enable_model_prior()
         return self.poolers[series_ticker]
 
     def _get_posterior(self, series_ticker: str) -> ConfidencePosterior:
@@ -190,6 +196,45 @@ class QuarterlineBrain:
                     # Distinct weather cities, sports games, or cross-category events are near-independent
                     prior = 0.05
                 corr[i, j] = corr[j, i] = prior
+        return corr
+
+    def estimate_market_correlation_matrix(self, opt_markets: list[MarketInput]) -> np.ndarray:
+        """Market-level correlation matrix respecting mutually exclusive brackets & threshold ladders.
+
+        Fixes the Gaussian copula fake-hedge bug where mutually exclusive temperature brackets
+        (e.g. KXHIGHCHI B41.5, B43.5, B45.5) were given +0.99 correlation instead of their true
+        negative mutually-exclusive correlation -sqrt(p_i*p_j / ((1-p_i)*(1-p_j))).
+        """
+        m = len(opt_markets)
+        if m <= 1:
+            return np.eye(m, dtype=float)
+        base_corr = self.estimate_coin_correlation_matrix([mk.coin for mk in opt_markets])
+        corr = base_corr.copy()
+        for i in range(m):
+            mi = opt_markets[i]
+            sti = (mi.strike_type or "greater_or_equal").lower()
+            for j in range(i + 1, m):
+                mj = opt_markets[j]
+                stj = (mj.strike_type or "greater_or_equal").lower()
+                if mi.event_ticker and mi.event_ticker == mj.event_ticker:
+                    if sti == "between" and stj == "between":
+                        # Mutually exclusive buckets in the same event can NEVER both settle YES
+                        pi = max(0.01, min(0.99, mi.p_star))
+                        pj = max(0.01, min(0.99, mj.p_star))
+                        rho = -math.sqrt((pi * pj) / max(1e-6, (1.0 - pi) * (1.0 - pj)))
+                        corr[i, j] = corr[j, i] = max(-0.90, min(-0.05, rho))
+                    elif (sti in ("greater", "greater_or_equal") and stj in ("greater", "greater_or_equal")) or (
+                        sti in ("less", "less_or_equal") and stj in ("less", "less_or_equal")
+                    ):
+                        # Comonotonic threshold ladder on the same underlying
+                        corr[i, j] = corr[j, i] = 0.95
+                    else:
+                        # Mixed bracket vs tail threshold in the same event
+                        corr[i, j] = corr[j, i] = -0.35
+                elif mi.coin.upper() == mj.coin.upper() and mi.coin.upper() not in _CRYPTO_ASSETS and mi.coin.upper() not in _INDEX_ASSETS:
+                    # Same weather city (e.g. KXHIGHCHI vs KXLOWTCHI) or same sports league:
+                    # moderately correlated daily weather rather than +0.99 identical
+                    corr[i, j] = corr[j, i] = 0.50
         return corr
 
     def decide(
@@ -349,6 +394,7 @@ class QuarterlineBrain:
                 btc_ret5=feats.btc_ret5,
                 btc_ret30=feats.btc_ret30,
                 spread_change=feats.spread_change,
+                use_model=not micro_only,
             )
             p_ftrl = pooler.predict(x_vec)
 
@@ -589,11 +635,14 @@ class QuarterlineBrain:
                     maker_sell_no_fill_prob=maker_sell_no_pi,
                     adverse_selection_delta=self.maker_model.adverse_selection_delta,
                     seconds_remaining=rem,
+                    event_ticker=ctx.event_ticker,
+                    strike_type=ctx.strike_type,
+                    kappa=self.bandit.get_kappa_for_series(ctx.series_ticker),
                 )
             )
             coins_for_corr.append(ctx.coin or ctx.series_ticker)
 
-        corr = self.estimate_coin_correlation_matrix(coins_for_corr)
+        corr = self.estimate_market_correlation_matrix(opt_markets)
 
         # Draw Gaussian copula scenarios ONCE and share between combo pricing and joint optimizer
         from quarterline.brain.optimizer import draw_gaussian_copula_scenarios
@@ -693,10 +742,12 @@ class QuarterlineBrain:
                         r_seconds=rep_rem,
                     )
 
-        # 3. Update Appetite Bandit shadows & choose next window's κ
+        # 3. Update category-isolated Appetite Bandit shadows & choose next window's κ
+        cat = classify_series_category(series_ticker)
         if abs(window_log_return) > 1e-9:
-            self.bandit.update_all_shadows(window_log_return, self.bandit.active_kappa)
-        next_kappa = self.bandit.choose_kappa()
+            used_k = self.bandit.get_kappa_for_series(series_ticker)
+            self.bandit.update_all_shadows(window_log_return, used_k, category=cat)
+        next_kappa = self.bandit.choose_kappa(category=cat)
 
         # 4. Record champion return & check Champion/Challenger promotions
         self.governance.record_window_return(self.governance.champion_version, ticker, window_log_return)

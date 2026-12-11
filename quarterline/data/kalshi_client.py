@@ -113,7 +113,18 @@ class KalshiPublicClient:
         self.error_count: int = 0
         self.rate_limit_hits: int = 0
         self.last_rtt_ms: float = 0.0
-        self._sem = asyncio.Semaphore(10)  # conservative concurrency cap
+        self._sem = asyncio.Semaphore(4)  # conservative concurrency cap to prevent 429 storms
+        self._rate_lock = asyncio.Lock()
+        self._min_request_interval = 0.125  # 8 req/s paced token bucket for unauthenticated public REST
+        self._next_allowed_ts = 0.0
+
+    async def _pace(self) -> None:
+        async with self._rate_lock:
+            now = time.monotonic()
+            if now < self._next_allowed_ts:
+                await asyncio.sleep(self._next_allowed_ts - now)
+                now = time.monotonic()
+            self._next_allowed_ts = now + self._min_request_interval
 
     async def __aenter__(self) -> KalshiPublicClient:
         await self.start()
@@ -127,7 +138,7 @@ class KalshiPublicClient:
             self._client = httpx.AsyncClient(
                 timeout=self.timeout,
                 headers={"User-Agent": "QUARTERLINE-PaperBot/0.1 (public-market-data)"},
-                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                limits=httpx.Limits(max_connections=12, max_keepalive_connections=6),
             )
 
     async def close(self) -> None:
@@ -146,6 +157,7 @@ class KalshiPublicClient:
         for attempt in range(4):
             base = bases[0] if attempt < 2 else bases[1]
             url = f"{base}{path}"
+            await self._pace()
             async with self._sem:
                 t0 = time.perf_counter()
                 try:
@@ -157,7 +169,10 @@ class KalshiPublicClient:
                     if resp.status_code == 429:
                         self.rate_limit_hits += 1
                         self.error_count += 1
-                        delay = (0.5 * (2**attempt)) + random.uniform(0.05, 0.35)
+                        retry_after = _parse_float(resp.headers.get("Retry-After"))
+                        delay = max(retry_after or 0.0, (0.75 * (2**attempt)) + random.uniform(0.1, 0.45))
+                        async with self._rate_lock:
+                            self._next_allowed_ts = max(self._next_allowed_ts, time.monotonic() + min(delay, 3.0))
                         await asyncio.sleep(delay)
                         continue
                     if resp.status_code >= 500:
