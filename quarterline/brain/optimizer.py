@@ -85,6 +85,7 @@ class CandidateAction:
     legs: list[dict[str, str]] = field(default_factory=list)
     seconds_remaining: float = 900.0
     kappa: float | None = None
+    held_qty: float = 0.0
 
 
 @dataclass
@@ -224,6 +225,8 @@ def solve_joint_log_growth(
         sigma_logit = 1.0 / math.sqrt(max(1.0, mk.n_eff) * p_clamped * (1.0 - p_clamped))
         p_yes_lcb = 1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, p_logit - 1.0 * sigma_logit))))
         p_no_lcb = 1.0 - (1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, p_logit + 1.0 * sigma_logit)))))
+        p_yes_maker_lcb = 1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, p_logit - 0.50 * sigma_logit))))
+        p_no_maker_lcb = 1.0 - (1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, p_logit + 0.50 * sigma_logit)))))
         post_std = math.sqrt(max(1e-6, p_clamped * (1.0 - p_clamped)) / (max(2.0, mk.n_eff) + 1.0))
         yes_spread_cost = (1.0 if mk.yes_bid is None else 0.50) * yes_spread
         no_spread_cost = (1.0 if mk.no_bid is None else 0.50) * no_spread
@@ -235,17 +238,17 @@ def solve_joint_log_growth(
         sellable_no = mk.held_no if mk.sellable_no is None else max(0.0, mk.sellable_no)
 
         # Fee-aware Maker-vs-Taker EV comparison for entries:
-        # Cross as a taker ONLY when net-of-fee LCB taker EV is strictly positive AND beats
-        # the expected net value of posting a $0-fee passive maker limit quote.
+        # Cross as a taker ONLY when net-of-fee 1-sigma LCB taker EV is strictly positive AND beats
+        # the expected net value of posting a $0-fee passive maker limit quote (0.5-sigma LCB + δ).
         maker_yes_ev = -float("inf")
         if mk.held_no <= 0.01 and mk.maker_yes_price is not None and mk.maker_yes_fill_prob > 0.01:
             maker_yes_fee = mk.maker_multiplier * 0.0175 * mk.maker_yes_price * (1.0 - mk.maker_yes_price)
-            maker_yes_ev = mk.maker_yes_fill_prob * (p_yes_lcb - mk.maker_yes_price - maker_yes_fee - mk.adverse_selection_delta)
+            maker_yes_ev = mk.maker_yes_fill_prob * (p_yes_maker_lcb - mk.maker_yes_price - maker_yes_fee - mk.adverse_selection_delta)
 
         maker_no_ev = -float("inf")
         if mk.held_yes <= 0.01 and mk.maker_no_price is not None and mk.maker_no_fill_prob > 0.01:
             maker_no_fee = mk.maker_multiplier * 0.0175 * mk.maker_no_price * (1.0 - mk.maker_no_price)
-            maker_no_ev = mk.maker_no_fill_prob * (p_no_lcb - mk.maker_no_price - maker_no_fee - mk.adverse_selection_delta)
+            maker_no_ev = mk.maker_no_fill_prob * (p_no_maker_lcb - mk.maker_no_price - maker_no_fee - mk.adverse_selection_delta)
 
         # 1. Taker BUY YES (physical netting + in-flight guard + beats maker EV after full taker fee)
         if not mk.has_pending_taker and mk.held_no <= 0.01 and cash > 0.01 and mk.yes_ask is not None and 0.001 <= mk.yes_ask <= 0.999 and mk.yes_ask_depth > 0:
@@ -270,6 +273,7 @@ def solve_joint_log_growth(
                         fee_multiplier=mk.fee_multiplier,
                         seconds_remaining=mk.seconds_remaining,
                         kappa=mk.kappa,
+                        held_qty=mk.held_yes,
                     )
                 )
 
@@ -296,6 +300,7 @@ def solve_joint_log_growth(
                         fee_multiplier=mk.fee_multiplier,
                         seconds_remaining=mk.seconds_remaining,
                         kappa=mk.kappa,
+                        held_qty=mk.held_no,
                     )
                 )
 
@@ -343,19 +348,14 @@ def solve_joint_log_growth(
                 )
             )
 
-        # 5. Resting Maker BUY YES (modeled with fill prob π and adverse selection δ; skip if holding NO or in-flight taker)
-        if not mk.has_pending_taker and mk.held_no <= 0.01 and mk.maker_yes_price is not None and mk.maker_yes_fill_prob > 0.01:
+        # 5. Resting Maker BUY YES (requires positive logit-LCB EV net of adverse selection δ)
+        if not mk.has_pending_taker and mk.held_no <= 0.01 and mk.maker_yes_price is not None and mk.maker_yes_fill_prob > 0.01 and maker_yes_ev > 0.0:
             q_p = mk.maker_yes_price
             maker_fee_u = mk.maker_multiplier * 0.0175 * q_p * (1.0 - q_p)
             cost_u = q_p + maker_fee_u
-            # Adverse selection shifts conditional probability against us when filled
-            p_adv = np.clip(p_draws[:, i] - mk.adverse_selection_delta, 1e-4, 1.0 - 1e-4)
+            yes_lcb_pen = max(0.0, p_clamped - p_yes_maker_lcb)
             filled_mask = rng_maker.random(num_scenarios) < mk.maker_yes_fill_prob
-            y_adv = (rng_maker.random(num_scenarios) < p_adv).astype(float)
-            # Blend correlated outcome with adverse selection shift when filled
-            payoff_if_filled = np.where(filled_mask, (y_vec * (1.0 - mk.adverse_selection_delta) + y_adv * mk.adverse_selection_delta) - cost_u, 0.0)
-            # Exact adverse selection expected payoff: E[Y | filled] = p - delta
-            payoff_if_filled = np.where(filled_mask, np.clip(y_vec - mk.adverse_selection_delta, 0.0, 1.0) - cost_u, 0.0)
+            payoff_if_filled = np.where(filled_mask, np.clip(y_vec - mk.adverse_selection_delta - yes_lcb_pen, 0.0, 1.0) - cost_u, 0.0)
             max_q = cash / max(cost_u, 1e-4)
             actions.append(
                 CandidateAction(
@@ -371,16 +371,18 @@ def solve_joint_log_growth(
                     payoff_vec=payoff_if_filled,
                     seconds_remaining=mk.seconds_remaining,
                     kappa=mk.kappa,
+                    held_qty=mk.held_yes,
                 )
             )
 
-        # 6. Resting Maker BUY NO (allows simultaneous two-sided quoting YES + NO when flat; skip if holding YES or in-flight taker)
-        if not mk.has_pending_taker and mk.held_yes <= 0.01 and mk.maker_no_price is not None and mk.maker_no_fill_prob > 0.01:
+        # 6. Resting Maker BUY NO (requires positive logit-LCB EV net of adverse selection δ)
+        if not mk.has_pending_taker and mk.held_yes <= 0.01 and mk.maker_no_price is not None and mk.maker_no_fill_prob > 0.01 and maker_no_ev > 0.0:
             q_p = mk.maker_no_price
             maker_fee_u = mk.maker_multiplier * 0.0175 * q_p * (1.0 - q_p)
             cost_u = q_p + maker_fee_u
+            no_lcb_pen = max(0.0, (1.0 - p_clamped) - p_no_maker_lcb)
             filled_mask = rng_maker.random(num_scenarios) < mk.maker_no_fill_prob
-            payoff_if_filled = np.where(filled_mask, np.clip(n_vec - mk.adverse_selection_delta, 0.0, 1.0) - cost_u, 0.0)
+            payoff_if_filled = np.where(filled_mask, np.clip(n_vec - mk.adverse_selection_delta - no_lcb_pen, 0.0, 1.0) - cost_u, 0.0)
             max_q = cash / max(cost_u, 1e-4)
             actions.append(
                 CandidateAction(
@@ -396,52 +398,54 @@ def solve_joint_log_growth(
                     payoff_vec=payoff_if_filled,
                     seconds_remaining=mk.seconds_remaining,
                     kappa=mk.kappa,
+                    held_qty=mk.held_no,
                 )
             )
 
-        # 7. Passive Maker SELL YES / NO on confirmed held positions
+        # 7. Passive Maker SELL YES / NO on confirmed held positions (require positive edge above fair + δ)
         if sellable_yes > 1e-6 and mk.maker_sell_yes_price is not None and mk.maker_sell_yes_fill_prob > 0.01:
             q_p = mk.maker_sell_yes_price
             maker_fee_u = mk.maker_multiplier * 0.0175 * q_p * (1.0 - q_p)
             net_p = q_p - maker_fee_u
-            filled_mask = rng_maker.random(num_scenarios) < mk.maker_sell_yes_fill_prob
-            # If our sell fills, adverse selection means true YES prob moved UP by delta
-            payoff_if_filled = np.where(filled_mask, net_p - np.clip(y_vec + mk.adverse_selection_delta, 0.0, 1.0), 0.0)
-            actions.append(
-                CandidateAction(
-                    kind="maker_sell_yes",
-                    ticker=mk.ticker,
-                    series_ticker=mk.series_ticker,
-                    side="yes",
-                    action="sell",
-                    order_type="maker",
-                    price=q_p,
-                    max_qty=sellable_yes,
-                    cash_per_unit=-net_p,
-                    payoff_vec=payoff_if_filled,
+            if net_p > p_clamped + mk.adverse_selection_delta:
+                filled_mask = rng_maker.random(num_scenarios) < mk.maker_sell_yes_fill_prob
+                payoff_if_filled = np.where(filled_mask, net_p - np.clip(y_vec + mk.adverse_selection_delta, 0.0, 1.0), 0.0)
+                actions.append(
+                    CandidateAction(
+                        kind="maker_sell_yes",
+                        ticker=mk.ticker,
+                        series_ticker=mk.series_ticker,
+                        side="yes",
+                        action="sell",
+                        order_type="maker",
+                        price=q_p,
+                        max_qty=sellable_yes,
+                        cash_per_unit=-net_p,
+                        payoff_vec=payoff_if_filled,
+                    )
                 )
-            )
 
         if sellable_no > 1e-6 and mk.maker_sell_no_price is not None and mk.maker_sell_no_fill_prob > 0.01:
             q_p = mk.maker_sell_no_price
             maker_fee_u = mk.maker_multiplier * 0.0175 * q_p * (1.0 - q_p)
             net_p = q_p - maker_fee_u
-            filled_mask = rng_maker.random(num_scenarios) < mk.maker_sell_no_fill_prob
-            payoff_if_filled = np.where(filled_mask, net_p - np.clip(n_vec + mk.adverse_selection_delta, 0.0, 1.0), 0.0)
-            actions.append(
-                CandidateAction(
-                    kind="maker_sell_no",
-                    ticker=mk.ticker,
-                    series_ticker=mk.series_ticker,
-                    side="no",
-                    action="sell",
-                    order_type="maker",
-                    price=q_p,
-                    max_qty=sellable_no,
-                    cash_per_unit=-net_p,
-                    payoff_vec=payoff_if_filled,
+            if net_p > (1.0 - p_clamped) + mk.adverse_selection_delta:
+                filled_mask = rng_maker.random(num_scenarios) < mk.maker_sell_no_fill_prob
+                payoff_if_filled = np.where(filled_mask, net_p - np.clip(n_vec + mk.adverse_selection_delta, 0.0, 1.0), 0.0)
+                actions.append(
+                    CandidateAction(
+                        kind="maker_sell_no",
+                        ticker=mk.ticker,
+                        series_ticker=mk.series_ticker,
+                        side="no",
+                        action="sell",
+                        order_type="maker",
+                        price=q_p,
+                        max_qty=sellable_no,
+                        cash_per_unit=-net_p,
+                        payoff_vec=payoff_if_filled,
+                    )
                 )
-            )
 
     # 8. Estimated Combo Candidates (Section 3.7)
     for cc in combo_candidates or []:
@@ -514,7 +518,8 @@ def solve_joint_log_growth(
 
     x_opt = np.maximum(0.0, res.x) if res.success or (-res.fun > base_obj) else x0
     # Apply Appetite Bandit multiplier κ (per-category when provided) and Time-Adjusted Kelly velocity factor
-    # ONLY to risk-adding buys; never throttle early cash-outs (sells)!
+    # to the TOTAL target position (held + incremental) rather than only the incremental gap.
+    # This ensures repeated ticks at κ=0.10 converge strictly to 0.10 * Full_Kelly instead of stacking to 1.0 * Full_Kelly.
     default_k = float(max(0.05, kappa))
     x_scaled = np.empty_like(x_opt)
     for i, a in enumerate(active_actions):
@@ -523,7 +528,9 @@ def solve_joint_log_growth(
         else:
             k_mult = float(max(0.05, a.kappa)) if a.kappa is not None else default_k
             v_mult = horizon_velocity_multiplier(a.seconds_remaining)
-            q_i = x_opt[i] * k_mult * v_mult
+            m_eff = k_mult * v_mult
+            target_total = m_eff * (a.held_qty + x_opt[i])
+            q_i = max(0.0, target_total - a.held_qty)
         x_scaled[i] = min(q_i, a.max_qty)
     total_buy_cash = float(np.dot(cash_costs, x_scaled))
     if total_buy_cash > cash * 0.999 and total_buy_cash > 0:

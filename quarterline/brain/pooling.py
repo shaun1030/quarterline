@@ -78,6 +78,10 @@ class FTRLLogOddsPooler:
                 delta[i] = -(self.z[i] - sign * self.l1) / denom
         w = self.w_prior + delta
 
+        # Zero-lock global logit intercept (bias): prevents one-sided OTM strike samples
+        # (e.g. 0/82 YES on KXSOLD) from learning a negative bias that corrupts ITM contracts.
+        w[0] = 0.0
+
         # Simplex projection on (logit_model, logit_mkt):
         # Prevents unconstrained FTRL weights from summing > 1.0 (e.g. 0.598 + 0.832 = 1.430)
         # and artificially over-sharpening logits outside [min(p_model, p_mkt), max(p_model, p_mkt)].
@@ -94,6 +98,10 @@ class FTRLLogOddsPooler:
             else:
                 w[1] = 0.40
                 w[2] = 0.60
+
+        # Regularization bound on secondary microstructure/lead-lag features so one-sided samples
+        # cannot blow up imbalance/flow weights.
+        w[3:] = np.clip(w[3:], -0.25, 0.25)
         return w
 
     @property
@@ -172,6 +180,7 @@ class FTRLLogOddsPooler:
             delta_w = w - self.w_prior
             p = sigmoid(float(np.dot(w, x)))
             g = row_weight * (p - y) * x
+            g[0] = 0.0
             sigma = (np.sqrt(self.n + g * g) - np.sqrt(self.n)) / self.alpha
             self.z += g - sigma * delta_w
             self.n += g * g

@@ -558,5 +558,116 @@ def test_zero_bid_tail_taker_blocked_by_logit_lcb_and_spread():
     assert len(taker_buys) == 0
 
 
+def test_fractional_kappa_stops_at_target_no_incremental_stacking():
+    # Repeated ticks at kappa=0.10 must converge to 0.10 * Full_Kelly, NOT stack to 1.0 * Full_Kelly!
+    held = 0.0
+    cash = 500.0
+    ask = 0.50
+    for tick in range(5):
+        mk = MarketInput(
+            ticker="KXHIGHCHI-26DEC12-B57.5",
+            series_ticker="KXHIGHCHI",
+            coin="CHI",
+            p_star=0.72,
+            n_eff=40.0,
+            yes_ask=ask, yes_ask_depth=500.0,
+            no_ask=0.52, no_ask_depth=500.0,
+            yes_bid=0.48, yes_bid_depth=500.0,
+            no_bid=0.50, no_bid_depth=500.0,
+            held_yes=held,
+            kappa=0.10,
+        )
+        res = solve_joint_log_growth(cash=cash, markets=[mk], corr_matrix=np.eye(1), kappa=0.10, num_scenarios=600, seed=42)
+        buy_qty = sum(q for a, q in res.selected_actions if a.action == "buy")
+        if tick == 0:
+            assert buy_qty >= 5.0
+            first_buy = buy_qty
+        else:
+            # Subsequent ticks must NOT keep stacking up another 10% of the gap
+            assert buy_qty <= 1.0
+        held += buy_qty
+        cash -= buy_qty * ask
+    # Total position stays disciplined near initial 0.10 * Full_Kelly (far below full Kelly ~200+ shares)
+    assert held <= first_buy + 1.0
+
+
+def test_ftrl_pooler_zero_locks_bias_on_one_sided_otm_sample():
+    from quarterline.brain.pooling import FTRLLogOddsPooler
+
+    pl = FTRLLogOddsPooler("KXSOLD", microstructure_only=False)
+    # Reproduce KXSOLD's 82 consecutive OTM 0-YES windows
+    for _ in range(82):
+        x = pl.build_vector(p_model=0.12, p_mkt=0.10, seconds_remaining=900.0, imbalance=0.8)
+        pl.update_window([x], outcome=0)
+
+    w = pl.weights
+    assert w["bias"] == pytest.approx(0.0)
+    assert abs(w["imbalance"]) <= 0.25 + 1e-9
+
+    # Evaluating a 98% ITM contract must NOT be dragged down to 86% by OTM sample bias
+    x_itm = pl.build_vector(p_model=0.98, p_mkt=0.98, seconds_remaining=900.0, imbalance=0.0)
+    assert pl.predict(x_itm) >= 0.975
+
+
+def test_posterior_decile_support_prevents_out_of_support_platt_extrapolation():
+    from quarterline.brain.posterior import ConfidencePosterior
+
+    post = ConfidencePosterior("KXSOLD")
+    for _ in range(60):
+        post.record(0.08, 0)
+    for _ in range(22):
+        post.record(0.25, 0)
+
+    # Out-of-support 98% ITM strike has 0 observations -> n_eff falls back to base_n_eff & no Platt distortion
+    assert post.n_eff_at(0.98) == pytest.approx(post.base_n_eff)
+    assert post.calibrate(0.98) == pytest.approx(0.98)
+    # In-support OTM region retains higher precision and still applies Platt compression
+    assert post.n_eff_at(0.08) > post.base_n_eff + 5.0
+    assert post.calibrate(0.08) < 0.08
+
+
+def test_maker_buy_respects_logit_lcb_and_maker_sell_blocks_zero_edge():
+    # Thin-edge sub-15c maker buy with n_eff=20 must be rejected by 0.5-sigma logit LCB + adverse selection
+    mk_buy = MarketInput(
+        ticker="KXBTC-TAIL-MAKER",
+        series_ticker="KXBTC",
+        coin="BTC",
+        p_star=0.12,
+        n_eff=20.0,
+        yes_ask=0.12, yes_ask_depth=100.0,
+        no_ask=0.90, no_ask_depth=100.0,
+        yes_bid=0.10, yes_bid_depth=100.0,
+        no_bid=0.88, no_bid_depth=100.0,
+        maker_yes_price=0.105,
+        maker_yes_fill_prob=0.50,
+        adverse_selection_delta=0.015,
+        kappa=0.10,
+    )
+    res_buy = solve_joint_log_growth(cash=200.0, markets=[mk_buy], corr_matrix=np.eye(1), kappa=0.10, num_scenarios=600, seed=42)
+    assert not any(a.kind == "maker_buy_yes" for a, _ in res_buy.selected_actions)
+
+    # Zero-edge maker sell (p* = 0.895, sell quote = 0.900, delta = 0.015) must NOT be posted
+    mk_sell = MarketInput(
+        ticker="KXHIGHNY-ZERO-SELL",
+        series_ticker="KXHIGHNY",
+        coin="NYC",
+        p_star=0.895,
+        n_eff=30.0,
+        yes_ask=0.90, yes_ask_depth=100.0,
+        no_ask=0.11, no_ask_depth=100.0,
+        yes_bid=0.89, yes_bid_depth=100.0,
+        no_bid=0.10, no_bid_depth=100.0,
+        held_yes=20.0,
+        sellable_yes=20.0,
+        maker_sell_yes_price=0.90,
+        maker_sell_yes_fill_prob=0.50,
+        adverse_selection_delta=0.015,
+        kappa=0.10,
+    )
+    res_sell = solve_joint_log_growth(cash=200.0, markets=[mk_sell], corr_matrix=np.eye(1), kappa=0.10, num_scenarios=600, seed=42)
+    assert not any(a.kind == "maker_sell_yes" for a, _ in res_sell.selected_actions)
+
+
+
 
 

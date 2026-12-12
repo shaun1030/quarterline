@@ -408,7 +408,7 @@ class QuarterlineBrain:
                 p_model=p_model,
                 p_mkt=p_mkt,
                 p_ftrl=p_ftrl,
-                n_eff_cal=post.n_eff,
+                n_eff_cal=post.n_eff_at(p_mkt),
                 seconds_remaining=rem,
                 microstructure_only=micro_only,
                 proxy_price=ctx.proxy_price,
@@ -463,15 +463,15 @@ class QuarterlineBrain:
                 if ro.action == "buy":
                     best_bid = ob.yes_best_bid if ro.side == "yes" else ob.no_best_bid
                     fair_side = p_star if ro.side == "yes" else (1.0 - p_star)
-                    # Cancel if resting bid is now above fair minus adverse selection, or >2c behind best bid
-                    if ro.price > fair_side - self.maker_model.adverse_selection_delta * 0.5:
+                    # Cancel if resting bid is now above fair minus full adverse selection, or >2c behind best bid
+                    if ro.price > fair_side - self.maker_model.adverse_selection_delta:
                         cancel_ids.append(oid)
                     elif best_bid is not None and (best_bid - ro.price) >= 0.02:
                         cancel_ids.append(oid)
                 else:
                     best_ask = ob.yes_best_ask if ro.side == "yes" else ob.no_best_ask
                     fair_side = p_star if ro.side == "yes" else (1.0 - p_star)
-                    if ro.price < fair_side + self.maker_model.adverse_selection_delta * 0.5:
+                    if ro.price < fair_side + self.maker_model.adverse_selection_delta:
                         cancel_ids.append(oid)
                     elif best_ask is not None and (ro.price - best_ask) >= 0.02:
                         cancel_ids.append(oid)

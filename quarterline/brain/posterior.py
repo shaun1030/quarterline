@@ -44,10 +44,27 @@ class ConfidencePosterior:
         self.history.append((p, y))
         self._platt_step(p, y)
 
+    def local_decile_count(self, p: float, num_bins: int = 10) -> float:
+        """Weighted observation count in p's price decile (full weight) + adjacent deciles (0.5 weight)."""
+        if not self.history:
+            return 0.0
+        p_c = max(1e-4, min(1.0 - 1e-4, float(p)))
+        target_bin = min(num_bins - 1, int(p_c * num_bins))
+        count = 0.0
+        for hp, _ in self.history:
+            b = min(num_bins - 1, int(hp * num_bins))
+            if b == target_bin:
+                count += 1.0
+            elif abs(b - target_bin) == 1:
+                count += 0.5
+        return count
+
     def calibrate(self, p_raw: float) -> float:
-        """Apply online Platt logit recalibration once >= 20 settled windows exist."""
+        """Apply online Platt logit recalibration only when >= 20 windows and local decile support exist."""
         p = max(0.002, min(0.998, float(p_raw)))
         if len(self.history) < 20:
+            return p
+        if self.local_decile_count(p) < 3.0:
             return p
         x = math.log(p / (1.0 - p))
         z = max(-12.0, min(12.0, self.platt_a * x + self.platt_b))
@@ -93,6 +110,18 @@ class ConfidencePosterior:
         quality_factor = 1.0 / (1.0 + (ece / 0.05) ** 2)
         raw = self.base_n_eff + n * quality_factor
         return float(max(self.base_n_eff, min(self.max_n_eff, raw)))
+
+    def n_eff_at(self, p: float) -> float:
+        """Decile-support-aware n_eff: falls back to base_n_eff in uncalibrated price regions."""
+        if not self.history:
+            return self.base_n_eff
+        local_n = self.local_decile_count(p)
+        if local_n <= 0.0:
+            return self.base_n_eff
+        ece = self.expected_calibration_error()
+        quality_factor = 1.0 / (1.0 + (ece / 0.05) ** 2)
+        local_eff = self.base_n_eff + local_n * quality_factor
+        return float(max(self.base_n_eff, min(self.n_eff, local_eff)))
 
     def beta_params(self, p_star: float) -> tuple[float, float]:
         p = max(1e-4, min(1.0 - 1e-4, float(p_star)))
