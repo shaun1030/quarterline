@@ -549,7 +549,12 @@ class PaperExchangeSimulator:
         fill_ts: datetime,
     ) -> SimFill | None:
         fill_qty = min(ro.remaining_contracts, fill_qty)
-        if fill_qty <= 1e-6:
+        if ro.action == "buy":
+            # Enforce Kalshi integer-contract clearing on maker buys (no 0.43 or 0.01 dust fills)
+            fill_qty = float(int(fill_qty + 1e-9))
+            if fill_qty < 1.0:
+                return None
+        elif fill_qty <= 1e-6:
             return None
 
         fee = calculate_fee(

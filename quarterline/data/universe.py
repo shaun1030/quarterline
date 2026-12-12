@@ -339,6 +339,9 @@ async def discover_multicategory_universe(
         return parsed
 
     # 2. Daily Weather Ensembles (Climate and Weather: High/Low US Cities)
+    max_close_ts_std = int(now_utc.timestamp() + max_horizon_s)
+    max_close_ts_ext = int(now_utc.timestamp() + max(max_horizon_s, 96.0 * 3600.0))
+
     if enable_weather:
         weather_added = 0
         for st in _WEATHER_PREFERRED_SERIES:
@@ -349,7 +352,13 @@ async def discover_multicategory_universe(
                 continue
             metric, city_code = parsed_w
             try:
-                raw_ms = await client.list_markets(status="open", series_ticker=st, limit=20, max_pages=1)
+                raw_ms = await client.list_markets(
+                    status="open",
+                    series_ticker=st,
+                    max_close_ts=max_close_ts_std,
+                    limit=40,
+                    max_pages=1,
+                )
             except Exception:
                 continue
             admitted = []
@@ -375,13 +384,20 @@ async def discover_multicategory_universe(
                 weather_added += 1
 
     # 3. Hourly / Daily Crypto Brackets (BTC, ETH, SOL, XRP)
+    # Pass max_close_ts + limit=200 so Kalshi returns near-term ATM strikes instead of next-week expiries!
     if enable_crypto_daily:
         crypto_added = 0
         for st, coin in _CRYPTO_DAILY_SERIES.items():
             if crypto_added >= 16:
                 break
             try:
-                raw_ms = await client.list_markets(status="open", series_ticker=st, limit=30, max_pages=1)
+                raw_ms = await client.list_markets(
+                    status="open",
+                    series_ticker=st,
+                    max_close_ts=max_close_ts_std,
+                    limit=200,
+                    max_pages=1,
+                )
             except Exception:
                 continue
             admitted = []
@@ -415,7 +431,13 @@ async def discover_multicategory_universe(
             if fin_added >= 12:
                 break
             try:
-                raw_ms = await client.list_markets(status="open", series_ticker=st, limit=30, max_pages=1)
+                raw_ms = await client.list_markets(
+                    status="open",
+                    series_ticker=st,
+                    max_close_ts=max_close_ts_ext,
+                    limit=100,
+                    max_pages=1,
+                )
             except Exception:
                 continue
             admitted = []
@@ -449,7 +471,13 @@ async def discover_multicategory_universe(
             if sports_added >= 12:
                 break
             try:
-                raw_ms = await client.list_markets(status="open", series_ticker=st, limit=30, max_pages=1)
+                raw_ms = await client.list_markets(
+                    status="open",
+                    series_ticker=st,
+                    max_close_ts=max_close_ts_ext,
+                    limit=60,
+                    max_pages=1,
+                )
             except Exception:
                 continue
             admitted = []

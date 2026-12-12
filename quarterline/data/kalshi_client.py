@@ -197,6 +197,7 @@ class KalshiPublicClient:
         *,
         status: str | None = "open",
         series_ticker: str | None = None,
+        max_close_ts: int | None = None,
         limit: int = 200,
         max_pages: int = 10,
     ) -> list[dict[str, Any]]:
@@ -208,6 +209,8 @@ class KalshiPublicClient:
                 params["status"] = status
             if series_ticker:
                 params["series_ticker"] = series_ticker
+            if max_close_ts is not None:
+                params["max_close_ts"] = int(max_close_ts)
             if cursor:
                 params["cursor"] = cursor
             data = await self._get("/markets", params=params)

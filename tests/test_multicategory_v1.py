@@ -348,3 +348,150 @@ def test_bandit_category_isolation_and_integer_contracts():
         assert qty >= 1.0 and qty == int(qty)
 
 
+def test_weather_metar_observation_truncates_impossible_brackets():
+    # Forecast ensemble centered at 42°F, but live ASOS METAR already observed a 44.0°F high today!
+    members = [41.5 + 0.05 * i for i in range(30)]
+    # Impossible lower high bracket 41-42°F ([40.5, 42.5]) MUST collapse to ~0 (1e-3 clamp)
+    p_dead_high, _, _ = ensemble_bracket_probability(
+        members,
+        strike_type="between",
+        floor_strike=41.0,
+        cap_strike=42.0,
+        seconds_remaining=20000.0,
+        metric="high",
+        obs_max_f=44.0,
+        latest_temp_f=39.5,
+        local_hour=18,
+    )
+    assert p_dead_high <= 0.005
+
+    # Post-peak evening (local_hour=18, temp already fell 4.5°F below 44.0°F): 43-44°F bracket dominates
+    p_live_high, _, _ = ensemble_bracket_probability(
+        members,
+        strike_type="between",
+        floor_strike=43.0,
+        cap_strike=44.0,
+        seconds_remaining=20000.0,
+        metric="high",
+        obs_max_f=44.0,
+        latest_temp_f=39.5,
+        local_hour=18,
+    )
+    assert p_live_high > 0.55
+
+    p_center_high, _, _ = ensemble_bracket_probability(
+        members,
+        strike_type="between",
+        floor_strike=43.0,
+        cap_strike=44.0,
+        seconds_remaining=20000.0,
+        metric="high",
+        obs_max_f=43.5,
+        latest_temp_f=39.5,
+        local_hour=18,
+    )
+    assert p_center_high > 0.75
+
+    # Morning low already hit 27.5°F -> impossible >30°F low bracket ([30.5, +inf)) MUST collapse to ~0
+    low_members = [30.0 + 0.05 * i for i in range(30)]
+    p_dead_low, _, _ = ensemble_bracket_probability(
+        low_members,
+        strike_type="greater",
+        floor_strike=30.0,
+        cap_strike=None,
+        seconds_remaining=20000.0,
+        metric="low",
+        obs_min_f=27.5,
+        latest_temp_f=38.0,
+        local_hour=18,
+    )
+    assert p_dead_low <= 0.005
+
+
+def test_zero_bid_live_book_marks_at_zero_not_cost_basis():
+    now = datetime.now(timezone.utc)
+    ledger = PaperLedger(starting_bankroll=500.0)
+    ledger.record_buy("KXHIGHCHI-DEAD", "KXHIGHCHI", "no", 100.0, 0.15, 0.50)
+
+    # Live orderbook where YES has active bids ($0.99) and NO has ZERO bids -> mark at $0.00!
+    live_dead_ob = ParsedOrderbook(ticker="KXHIGHCHI-DEAD", ts=now, yes_bids=[(0.99, 500.0)], no_bids=[])
+    val_live, upnl_live, marks_live = ledger.mark_open_positions_at_bid({"KXHIGHCHI-DEAD": live_dead_ob})
+    assert val_live == pytest.approx(0.0)
+    assert marks_live[("KXHIGHCHI-DEAD", "no")]["bid"] == pytest.approx(0.0)
+    assert upnl_live == pytest.approx(-15.50)
+
+    # Closed/missing book (ob is None) still falls back to cost basis while awaiting official settlement
+    val_closed, _, _ = ledger.mark_open_positions_at_bid({})
+    assert val_closed == pytest.approx(15.0)
+
+
+def test_same_ticker_yes_no_buy_nets_immediately():
+    ledger = PaperLedger(starting_bankroll=500.0)
+    ledger.record_buy("KXLOWTNYC-B43.5", "KXLOWTNYC", "no", 10.0, 0.80, 0.0)
+    # Buying 25 YES on the same ticker must net 10 pairs at $1.00 payout and leave ONLY YES 15
+    ledger.record_buy("KXLOWTNYC-B43.5", "KXLOWTNYC", "yes", 25.0, 0.10, 0.0)
+    assert ledger.held_contracts("KXLOWTNYC-B43.5", "no") == pytest.approx(0.0)
+    assert ledger.held_contracts("KXLOWTNYC-B43.5", "yes") == pytest.approx(15.0)
+    # Realized P&L on netted 10 pairs: 10 * (1.00 - 0.80 - 0.10) = +$1.00
+    assert ledger.realized_pnl_singles == pytest.approx(1.0)
+
+
+def test_same_event_sports_correlation_is_negative_and_kxinxu_pooler_upgrades():
+    brain = QuarterlineBrain(starting_bankroll=500.0, num_scenarios=400)
+    m_min = MarketInput(
+        ticker="KXNBAGAME-26DEC12MINPHX-MIN",
+        series_ticker="KXNBAGAME",
+        coin="NBA",
+        p_star=0.58,
+        n_eff=30.0,
+        yes_ask=0.58, yes_ask_depth=100, no_ask=0.43, no_ask_depth=100,
+        yes_bid=0.57, yes_bid_depth=100, no_bid=0.42, no_bid_depth=100,
+        event_ticker="KXNBAGAME-26DEC12MINPHX",
+        strike_type="greater_or_equal",
+    )
+    m_phx = MarketInput(
+        ticker="KXNBAGAME-26DEC12MINPHX-PHX",
+        series_ticker="KXNBAGAME",
+        coin="NBA",
+        p_star=0.42,
+        n_eff=30.0,
+        yes_ask=0.43, yes_ask_depth=100, no_ask=0.58, no_ask_depth=100,
+        yes_bid=0.42, yes_bid_depth=100, no_bid=0.57, no_bid_depth=100,
+        event_ticker="KXNBAGAME-26DEC12MINPHX",
+        strike_type="greater_or_equal",
+    )
+    corr = brain.estimate_market_correlation_matrix([m_min, m_phx])
+    # Opposing teams in the same NBA game must be strongly negatively correlated, NOT +0.95!
+    assert corr[0, 1] < -0.50
+
+    # Trained microstructure_only pooler (like KXINXU with 10 windows) must still upgrade cleanly
+    pl = brain._get_pooler("KXINXU", microstructure_only=True)
+    pl.n_windows_trained = 10
+    pl.z[2] = -2.0
+    pl_up = brain._get_pooler("KXINXU", microstructure_only=False)
+    assert pl_up.microstructure_only is False
+    assert pl_up.weights["logit_model"] == pytest.approx(0.40)
+    assert pl_up.weights["logit_mkt"] == pytest.approx(0.60)
+
+
+def test_maker_buy_enforces_integer_clearing_no_fractional_dust():
+    from quarterline.sim.simulator import PaperExchangeSimulator
+
+    now = datetime.now(timezone.utc)
+    ledger = PaperLedger(starting_bankroll=500.0)
+    sim = PaperExchangeSimulator(ledger, latency_seconds=0.0)
+    ob = ParsedOrderbook(ticker="T-INT", ts=now, yes_bids=[(0.40, 10.0)], no_bids=[(0.58, 10.0)])
+    sim.submit_order(
+        decision_ts=now, ticker="T-INT", series_ticker="KXHIGHCHI",
+        side="yes", action="buy", order_type="maker", contracts=5.0, limit_price=0.41,
+    )
+    sim.on_orderbook_snapshot(ob)
+    # Fractional public trade of 0.43 contracts must NOT create a 0.43 dust fill
+    fills_dust = sim.on_public_trade({"ticker": "T-INT", "ts": now, "yes_price": 0.40, "no_price": 0.60, "count": 0.43, "taker_side": "no"})
+    assert len(fills_dust) == 0
+    # Trade of 2.43 contracts fills exact integer 2.0 contracts
+    fills_int = sim.on_public_trade({"ticker": "T-INT", "ts": now, "yes_price": 0.40, "no_price": 0.60, "count": 2.43, "taker_side": "no"})
+    assert len(fills_int) == 1 and fills_int[0].contracts == pytest.approx(2.0)
+
+
+

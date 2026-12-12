@@ -136,9 +136,10 @@ class QuarterlineBrain:
             )
         else:
             pooler = self.poolers[series_ticker]
-            # Fix bootstrap deadlock: if external feed was missing on tick 1 but is now online,
-            # upgrade the cold-start pooler so w_model is never permanently stuck at 0.0.
-            if not microstructure_only and pooler.microstructure_only and pooler.n_windows_trained == 0:
+            # Fix bootstrap deadlock: if external feed was missing earlier (even across prior
+            # microstructure-only windows like KXINXU) and is now online, upgrade the pooler
+            # so w_model is never permanently stuck at 0.0.
+            if not microstructure_only and pooler.microstructure_only:
                 pooler.enable_model_prior()
         return self.poolers[series_ticker]
 
@@ -217,12 +218,15 @@ class QuarterlineBrain:
                 mj = opt_markets[j]
                 stj = (mj.strike_type or "greater_or_equal").lower()
                 if mi.event_ticker and mi.event_ticker == mj.event_ticker:
-                    if sti == "between" and stj == "between":
-                        # Mutually exclusive buckets in the same event can NEVER both settle YES
+                    same_event_sports = classify_series_category(mi.series_ticker) == "Sports"
+                    if same_event_sports or (sti == "between" and stj == "between"):
+                        # Mutually exclusive outcomes in the same event (weather brackets or
+                        # opposing teams in the same sports game) can NEVER both settle YES.
                         pi = max(0.01, min(0.99, mi.p_star))
                         pj = max(0.01, min(0.99, mj.p_star))
                         rho = -math.sqrt((pi * pj) / max(1e-6, (1.0 - pi) * (1.0 - pj)))
-                        corr[i, j] = corr[j, i] = max(-0.90, min(-0.05, rho))
+                        floor_rho = -0.98 if same_event_sports else -0.90
+                        corr[i, j] = corr[j, i] = max(floor_rho, min(-0.05, rho))
                     elif (sti in ("greater", "greater_or_equal") and stj in ("greater", "greater_or_equal")) or (
                         sti in ("less", "less_or_equal") and stj in ("less", "less_or_equal")
                     ):

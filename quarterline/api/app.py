@@ -169,6 +169,11 @@ async def get_portfolio(
                 if latest_ob
                 else None
             )
+            opp_bid = (
+                (latest_ob.no_best_bid if pos["side"] == "yes" else latest_ob.yes_best_bid)
+                if latest_ob
+                else None
+            )
             contracts = float(pos["contracts"])
             avg_entry = float(pos["avg_entry"])
             fees = float(pos.get("fees_paid", 0.0))
@@ -176,9 +181,15 @@ async def get_portfolio(
             if mkt and mkt.close_time:
                 ct = mkt.close_time if mkt.close_time.tzinfo else mkt.close_time.replace(tzinfo=timezone.utc)
                 rem_s = max(0.0, (ct - now).total_seconds())
-            # If bid is missing (e.g. closed market awaiting official Kalshi settlement),
-            # fall back to avg_entry so Portfolio Value never shows a fake $0 dip.
-            bid = float(raw_bid) if (raw_bid is not None and raw_bid > 0) else avg_entry
+            # Strict liquidation mark-to-market: if the market is live and the opposing side has
+            # active bids while our side has $0.00 bid, mark at $0.00 (never phantom cost basis!).
+            # Fall back to avg_entry ONLY when closed/awaiting settlement or book is completely empty.
+            if raw_bid is not None and raw_bid > 0:
+                bid = float(raw_bid)
+            elif latest_ob is not None and rem_s > 0 and opp_bid is not None and opp_bid > 0:
+                bid = 0.0
+            else:
+                bid = avg_entry
             val = contracts * bid
             cost = contracts * avg_entry + fees
             upnl = val - cost
@@ -260,12 +271,26 @@ async def get_portfolio(
     elif curve[-1]["equity_singles"] != live_pt["equity_singles"] or curve[-1]["equity_all"] != live_pt["equity_all"]:
         curve.append(live_pt)
 
+    # Deposit-adjusted window P&L: detect one-time capital deposits inside the selected range
+    # (step equity jump >= $95 with negligible realized P&L / open-value change) so top-ups
+    # never inflate day_change or day_change_pct as fake trading profit.
+    in_window_deposits = 0.0
+    for idx in range(1, len(snaps)):
+        prev_s, cur_s = snaps[idx - 1], snaps[idx]
+        d_eq = float(cur_s.total_equity_singles) - float(prev_s.total_equity_singles)
+        d_real = float(cur_s.realized_pnl_singles or 0.0) - float(prev_s.realized_pnl_singles or 0.0)
+        d_open = float(cur_s.open_value_bid or 0.0) - float(prev_s.open_value_bid or 0.0)
+        if d_eq >= 95.0 and abs(d_real) < 50.0 and abs(d_open) < 50.0:
+            in_window_deposits += round(d_eq - d_real, 2)
+
     start_ref_singles = float(curve[0]["equity_singles"]) if curve else starting_bankroll
     start_ref_all = float(curve[0]["equity_all"]) if curve else starting_bankroll
-    day_change = equity_singles - start_ref_singles
-    day_change_pct = (day_change / start_ref_singles * 100.0) if start_ref_singles > 0 else 0.0
-    day_change_all = equity_all - start_ref_all
-    day_change_all_pct = (day_change_all / start_ref_all * 100.0) if start_ref_all > 0 else 0.0
+    adj_base_singles = start_ref_singles + in_window_deposits
+    adj_base_all = start_ref_all + in_window_deposits
+    day_change = equity_singles - adj_base_singles
+    day_change_pct = (day_change / adj_base_singles * 100.0) if adj_base_singles > 0 else 0.0
+    day_change_all = equity_all - adj_base_all
+    day_change_all_pct = (day_change_all / adj_base_all * 100.0) if adj_base_all > 0 else 0.0
 
     return {
         "range_key": range_key,
@@ -971,6 +996,7 @@ async def get_bandit() -> dict[str, Any]:
 
     return {
         "active_kappa": bandit.get("active_kappa", 0.75),
+        "category_kappa": bandit.get("category_kappa", {}),
         "arms": bandit.get("arms", {}),
         "quant_desk": desk.global_summary(),
         "champion_version": gov.get("champion_version", "champion_v1"),

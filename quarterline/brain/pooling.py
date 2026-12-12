@@ -84,12 +84,18 @@ class FTRLLogOddsPooler:
         return {name: float(w[i]) for i, name in enumerate(FEATURE_NAMES)}
 
     def enable_model_prior(self) -> None:
-        """Upgrade a cold-start microstructure_only pooler when its external model feed comes online."""
+        """Upgrade a microstructure_only pooler when its external model feed comes online."""
         if not self.microstructure_only:
             return
         self.microstructure_only = False
         self.w_prior[1] = 0.40
         self.w_prior[2] = 0.60
+        # Reset FTRL accumulators on logit_model and logit_mkt so previously deadlocked series
+        # (e.g. KXINXU with w_model=0.0, w_mkt=1.103) start cleanly at the balanced 40/60 prior.
+        self.z[1] = 0.0
+        self.n[1] = 0.0
+        self.z[2] = 0.0
+        self.n[2] = 0.0
 
     def build_vector(
         self,

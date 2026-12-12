@@ -142,6 +142,38 @@ class PaperLedger:
         self.fees_paid_singles += fee
         self.fees_by_series[series_ticker] = self.fees_by_series.get(series_ticker, 0.0) + fee
 
+        # Kalshi clearinghouse netting: buying YES while holding NO (or vice versa) on the same
+        # ticker immediately nets matched pairs at $1.00 payout, eliminating simultaneous YES+NO dust.
+        opp_side = "no" if side == "yes" else "yes"
+        opp_key = (ticker, opp_side)
+        opp_pos = self.positions.get(opp_key)
+        rem_contracts = contracts
+        rem_fee = fee
+        if opp_pos is not None and opp_pos.contracts > 1e-9:
+            matched = min(rem_contracts, opp_pos.contracts)
+            prop_new_fee = fee * (matched / contracts) if contracts > 0 else 0.0
+            prop_opp_fee = opp_pos.fees_paid * (matched / opp_pos.contracts) if opp_pos.contracts > 0 else 0.0
+            payout = matched * 1.0
+            pnl = payout - matched * (price + opp_pos.avg_entry) - prop_new_fee - prop_opp_fee
+            self.cash += payout
+            self.realized_pnl_singles += pnl
+            self.realized_pnl_by_series[series_ticker] = (
+                self.realized_pnl_by_series.get(series_ticker, 0.0) + pnl
+            )
+            if pnl >= 0:
+                self.wins += 1
+            else:
+                self.losses += 1
+            opp_pos.contracts -= matched
+            opp_pos.fees_paid = max(0.0, opp_pos.fees_paid - prop_opp_fee)
+            if opp_pos.contracts <= 1e-9:
+                self.positions.pop(opp_key, None)
+            rem_contracts -= matched
+            rem_fee = max(0.0, fee - prop_new_fee)
+
+        if rem_contracts <= 1e-9:
+            return
+
         key = (ticker, side)
         pos = self.positions.get(key)
         if pos is None:
@@ -149,15 +181,15 @@ class PaperLedger:
                 ticker=ticker,
                 series_ticker=series_ticker,
                 side=side,
-                contracts=contracts,
+                contracts=rem_contracts,
                 avg_entry=price,
-                fees_paid=fee,
+                fees_paid=rem_fee,
             )
         else:
-            total_c = pos.contracts + contracts
-            pos.avg_entry = ((pos.avg_entry * pos.contracts) + (price * contracts)) / total_c
+            total_c = pos.contracts + rem_contracts
+            pos.avg_entry = ((pos.avg_entry * pos.contracts) + (price * rem_contracts)) / total_c
             pos.contracts = total_c
-            pos.fees_paid += fee
+            pos.fees_paid += rem_fee
 
     def record_sell(
         self,
@@ -273,9 +305,17 @@ class PaperLedger:
                 val = pos.contracts * eff_bid
             else:
                 levels = ob.yes_bids if pos.side == "yes" else ob.no_bids
+                opp_levels = ob.no_bids if pos.side == "yes" else ob.yes_bids
                 if not levels:
-                    eff_bid = pos.avg_entry
-                    val = pos.contracts * eff_bid
+                    if opp_levels:
+                        # Live orderbook has active opposing bids and $0.00 bid on our side:
+                        # mark strictly at $0.00 liquidation value (never phantom cost basis!).
+                        eff_bid = 0.0
+                        val = 0.0
+                    else:
+                        # Both sides empty (halted/closed book awaiting official settlement)
+                        eff_bid = pos.avg_entry
+                        val = pos.contracts * eff_bid
                 else:
                     rem = pos.contracts
                     val = 0.0
