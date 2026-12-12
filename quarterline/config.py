@@ -20,8 +20,8 @@ class Settings(BaseSettings):
     sim_latency_seconds: float = 1.5
     fee_rounding_precision: float = 0.01  # $0.01 conservative whole-cent ceil (matches published table)
 
-    # Retention for raw 1s snapshots and proxy ticks
-    raw_retention_days: int = 14
+    # Retention for raw 1s snapshots and proxy ticks (compact for 256 MB Northflank Sandbox)
+    raw_retention_days: int = 3
 
     # Optional LLM API (non-decision tasks only)
     llm_api_key: str = ""

@@ -143,6 +143,36 @@ class QuarterlineBot:
         if orphan_tickers:
             logger.info("Queued %d orphaned/zombie positions for immediate settlement sweep", len(orphan_tickers))
 
+        # 3. Also check active open positions whose orderbook went empty/halted or that belong to
+        #    sports series (Kalshi settles sports games immediately after final whistle, days before
+        #    nominal close_time), so settled positions never freeze capital.
+        early_check_tickers = {
+            tkr
+            for (tkr, _), pos in self.ledger.positions.items()
+            if pos.contracts > 1e-6
+            and tkr in active_tickers
+            and tkr not in self.recorder._pending_settlement
+            and (
+                (self.recorder.latest_books.get(tkr) is not None
+                 and not self.recorder.latest_books[tkr].yes_bids
+                 and not self.recorder.latest_books[tkr].no_bids)
+                or pos.series_ticker.upper().startswith(("KXNBA", "KXNHL", "KXNFL", "KXMLB", "KXMMA", "KXNCAA"))
+            )
+        }
+        early_settled_cnt = 0
+        for tkr in early_check_tickers:
+            try:
+                raw = await self.kalshi.get_market(tkr)
+                parsed = self.kalshi.parse_market_fields(raw)
+                if parsed.get("result") in ("yes", "no"):
+                    self.recorder._pending_settlement[tkr] = parsed
+                    self.recorder.active_markets.pop(tkr, None)
+                    early_settled_cnt += 1
+            except Exception as exc:
+                logger.warning("Early settlement check failed for %s: %s", tkr, exc)
+        if early_settled_cnt:
+            logger.info("Detected %d early-settled active positions and queued for settlement", early_settled_cnt)
+
     async def save_persisted_state(self) -> None:
         now = datetime.now(timezone.utc)
         payloads = {
@@ -233,8 +263,9 @@ class QuarterlineBot:
         now = datetime.now(timezone.utc)
         now_mono = time.monotonic()
 
-        # 1. Refresh universe every 10 minutes
-        await self.recorder.refresh_universe()
+        # 1. Refresh universe every 10 minutes (pruning stale non-held markets)
+        held_tickers = {tkr for (tkr, _), p in self.ledger.positions.items() if p.contracts > 1e-6}
+        await self.recorder.refresh_universe(held_tickers=held_tickers)
 
         # 1b. Refresh external free data feeds for active multi-category series (each feed is internally TTL-cached)
         for ds in list(self.recorder.series.values()):
@@ -692,7 +723,8 @@ class QuarterlineBot:
         await self.sports_feed.start()
         # Immediately discover active markets and settle any zombie positions left over from prior restarts
         try:
-            await self.recorder.refresh_universe(force=True)
+            held_tickers = {tkr for (tkr, _), p in self.ledger.positions.items() if p.contracts > 1e-6}
+            await self.recorder.refresh_universe(force=True, held_tickers=held_tickers)
             await self.reconcile_state()
         except Exception as exc:
             logger.warning("Initial startup reconciliation warning: %s", exc)

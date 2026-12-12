@@ -203,22 +203,33 @@ def solve_joint_log_growth(
         y_vec = outcomes[:, i]
         n_vec = 1.0 - y_vec
 
-        # Logit-space posterior uncertainty LCB + spread crossing cost.
+        # Logit-space posterior uncertainty LCB + side-exact spread crossing cost.
         # In logit space, sigma_logit = 1 / sqrt(n_eff * p * (1 - p)), which naturally widens
         # at extreme <10c tails (stopping phantom longshot bets) without any hardcoded price wall.
-        if mk.yes_ask is not None and mk.yes_bid is not None and mk.yes_ask >= mk.yes_bid:
-            book_spread = float(mk.yes_ask - mk.yes_bid)
-        elif mk.no_ask is not None and mk.no_bid is not None and mk.no_ask >= mk.no_bid:
-            book_spread = float(mk.no_ask - mk.no_bid)
-        else:
-            book_spread = 0.01
+        yes_spread = (
+            float(max(0.0, mk.yes_ask - (mk.yes_bid if mk.yes_bid is not None else 0.0)))
+            if mk.yes_ask is not None
+            else 0.01
+        )
+        no_spread = (
+            float(max(0.0, mk.no_ask - (mk.no_bid if mk.no_bid is not None else 0.0)))
+            if mk.no_ask is not None
+            else 0.01
+        )
+        book_spread = min(yes_spread, no_spread) if (mk.yes_ask is not None and mk.no_ask is not None) else (
+            yes_spread if mk.yes_ask is not None else no_spread
+        )
         p_clamped = max(1e-4, min(1.0 - 1e-4, mk.p_star))
         p_logit = math.log(p_clamped / (1.0 - p_clamped))
         sigma_logit = 1.0 / math.sqrt(max(1.0, mk.n_eff) * p_clamped * (1.0 - p_clamped))
-        p_yes_lcb = 1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, p_logit - 0.50 * sigma_logit))))
-        p_no_lcb = 1.0 - (1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, p_logit + 0.50 * sigma_logit)))))
+        p_yes_lcb = 1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, p_logit - 1.0 * sigma_logit))))
+        p_no_lcb = 1.0 - (1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, p_logit + 1.0 * sigma_logit)))))
         post_std = math.sqrt(max(1e-6, p_clamped * (1.0 - p_clamped)) / (max(2.0, mk.n_eff) + 1.0))
+        yes_spread_cost = (1.0 if mk.yes_bid is None else 0.50) * yes_spread
+        no_spread_cost = (1.0 if mk.no_bid is None else 0.50) * no_spread
         taker_slip = 0.50 * book_spread + 0.35 * post_std
+        taker_buy_yes_slip = yes_spread_cost + max(0.35 * post_std, 0.75 * max(0.0, p_clamped - p_yes_lcb))
+        taker_buy_no_slip = no_spread_cost + max(0.35 * post_std, 0.75 * max(0.0, (1.0 - p_clamped) - p_no_lcb))
 
         sellable_yes = mk.held_yes if mk.sellable_yes is None else max(0.0, mk.sellable_yes)
         sellable_no = mk.held_no if mk.sellable_no is None else max(0.0, mk.sellable_no)
@@ -240,7 +251,7 @@ def solve_joint_log_growth(
         if not mk.has_pending_taker and mk.held_no <= 0.01 and cash > 0.01 and mk.yes_ask is not None and 0.001 <= mk.yes_ask <= 0.999 and mk.yes_ask_depth > 0:
             fee_u = _marginal_taker_fee_per_contract(mk.yes_ask, mk.fee_multiplier, mk.fee_type)
             cost_u = mk.yes_ask + fee_u
-            taker_yes_ev = p_yes_lcb - cost_u - 0.50 * book_spread
+            taker_yes_ev = p_yes_lcb - cost_u - yes_spread_cost
             if cost_u < 1.0 and taker_yes_ev > 0.0 and taker_yes_ev > maker_yes_ev:
                 max_q = min(mk.yes_ask_depth, cash / max(cost_u, 1e-4))
                 actions.append(
@@ -254,7 +265,7 @@ def solve_joint_log_growth(
                         price=mk.yes_ask,
                         max_qty=max_q,
                         cash_per_unit=cost_u,
-                        payoff_vec=y_vec - cost_u - taker_slip,
+                        payoff_vec=y_vec - cost_u - taker_buy_yes_slip,
                         fee_type=mk.fee_type,
                         fee_multiplier=mk.fee_multiplier,
                         seconds_remaining=mk.seconds_remaining,
@@ -266,7 +277,7 @@ def solve_joint_log_growth(
         if not mk.has_pending_taker and mk.held_yes <= 0.01 and cash > 0.01 and mk.no_ask is not None and 0.001 <= mk.no_ask <= 0.999 and mk.no_ask_depth > 0:
             fee_u = _marginal_taker_fee_per_contract(mk.no_ask, mk.fee_multiplier, mk.fee_type)
             cost_u = mk.no_ask + fee_u
-            taker_no_ev = p_no_lcb - cost_u - 0.50 * book_spread
+            taker_no_ev = p_no_lcb - cost_u - no_spread_cost
             if cost_u < 1.0 and taker_no_ev > 0.0 and taker_no_ev > maker_no_ev:
                 max_q = min(mk.no_ask_depth, cash / max(cost_u, 1e-4))
                 actions.append(
@@ -280,7 +291,7 @@ def solve_joint_log_growth(
                         price=mk.no_ask,
                         max_qty=max_q,
                         cash_per_unit=cost_u,
-                        payoff_vec=n_vec - cost_u - taker_slip,
+                        payoff_vec=n_vec - cost_u - taker_buy_no_slip,
                         fee_type=mk.fee_type,
                         fee_multiplier=mk.fee_multiplier,
                         seconds_remaining=mk.seconds_remaining,

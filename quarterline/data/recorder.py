@@ -57,7 +57,11 @@ class MarketRecorder:
         self._last_discovery_ts: float = 0.0
         self._last_retention_ts: float = 0.0
 
-    async def refresh_universe(self, force: bool = False) -> None:
+    async def refresh_universe(
+        self,
+        force: bool = False,
+        held_tickers: set[str] | None = None,
+    ) -> None:
         now = time.monotonic()
         if not force and (now - self._last_discovery_ts) < settings.discovery_interval_seconds:
             return
@@ -81,14 +85,20 @@ class MarketRecorder:
                 self.perp_feed.add_coin(ds.underlying)
 
         now_utc = datetime.now(timezone.utc)
+        discovered_tickers: set[str] = set()
         for m in markets:
             tkr = m["ticker"]
+            discovered_tickers.add(tkr)
             self.active_markets[tkr] = m
 
-        # Move closed markets to pending settlement
+        # Prune stale non-held markets that dropped out of the top-N discovery set so active_markets
+        # stays strictly bounded near max_active_markets on 0.1 vCPU / 256 MB RAM.
+        keep_held = held_tickers or set()
         for tkr, m in list(self.active_markets.items()):
             if m["close_time"] and m["close_time"] <= now_utc:
                 self._pending_settlement[tkr] = m
+                self.active_markets.pop(tkr, None)
+            elif discovered_tickers and tkr not in discovered_tickers and tkr not in keep_held:
                 self.active_markets.pop(tkr, None)
 
         async with session_scope(self.engine) as session:

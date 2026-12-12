@@ -181,13 +181,16 @@ async def get_portfolio(
             if mkt and mkt.close_time:
                 ct = mkt.close_time if mkt.close_time.tzinfo else mkt.close_time.replace(tzinfo=timezone.utc)
                 rem_s = max(0.0, (ct - now).total_seconds())
-            # Strict liquidation mark-to-market: if the market is live and the opposing side has
-            # active bids while our side has $0.00 bid, mark at $0.00 (never phantom cost basis!).
-            # Fall back to avg_entry ONLY when closed/awaiting settlement or book is completely empty.
+            # Strict liquidation mark-to-market: if the latest orderbook (live OR closed awaiting
+            # settlement) has active opposing bids while our side has $0.00 bid, mark at $0.00.
+            # Otherwise prefer persisted last_known_bid before falling back to avg_entry.
+            persisted_lkb = pos.get("last_known_bid")
             if raw_bid is not None and raw_bid > 0:
                 bid = float(raw_bid)
-            elif latest_ob is not None and rem_s > 0 and opp_bid is not None and opp_bid > 0:
+            elif latest_ob is not None and opp_bid is not None and opp_bid > 0:
                 bid = 0.0
+            elif persisted_lkb is not None:
+                bid = float(persisted_lkb)
             else:
                 bid = avg_entry
             val = contracts * bid

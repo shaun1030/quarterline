@@ -420,16 +420,27 @@ class PaperExchangeSimulator:
                 reason=po.reason,
             )
 
-        # Taker BUY: preview without mutating first to verify collateral
+        # Taker BUY: enforce Kalshi integer-contract clearing (>= 1) and preview collateral first
         avail_cash = self.ledger.available_cash
         if avail_cash <= 0.01:
             return None
 
-        preview_fills, preview_qty, preview_vwap = walk_mutable_levels(
-            mutable_levels, desired, is_buy=True, limit_price=po.limit_price, mutate=False
-        )
-        if preview_qty <= 1e-6:
+        desired_int = float(int(desired + 1e-9))
+        if desired_int < 1.0:
             return None
+
+        preview_fills, preview_qty, preview_vwap = walk_mutable_levels(
+            mutable_levels, desired_int, is_buy=True, limit_price=po.limit_price, mutate=False
+        )
+        preview_qty_int = float(int(preview_qty + 1e-9))
+        if preview_qty_int < 1.0:
+            return None
+        if preview_qty_int < preview_qty - 1e-6:
+            preview_fills, preview_qty, preview_vwap = walk_mutable_levels(
+                mutable_levels, preview_qty_int, is_buy=True, limit_price=po.limit_price, mutate=False
+            )
+            if preview_qty < 1.0 - 1e-6:
+                return None
 
         fee = calculate_multi_level_taker_fee(
             preview_fills,

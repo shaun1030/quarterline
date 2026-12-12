@@ -76,7 +76,25 @@ class FTRLLogOddsPooler:
                 sign = 1.0 if self.z[i] > 0 else -1.0
                 denom = (self.beta + math.sqrt(self.n[i])) / self.alpha + self.l2
                 delta[i] = -(self.z[i] - sign * self.l1) / denom
-        return self.w_prior + delta
+        w = self.w_prior + delta
+
+        # Simplex projection on (logit_model, logit_mkt):
+        # Prevents unconstrained FTRL weights from summing > 1.0 (e.g. 0.598 + 0.832 = 1.430)
+        # and artificially over-sharpening logits outside [min(p_model, p_mkt), max(p_model, p_mkt)].
+        if self.microstructure_only:
+            w[1] = 0.0
+            w[2] = float(max(0.0, min(1.0, w[2])))
+        else:
+            w_m = max(0.0, float(w[1]))
+            w_k = max(0.0, float(w[2]))
+            total = w_m + w_k
+            if total > 1e-6:
+                w[1] = w_m / total
+                w[2] = w_k / total
+            else:
+                w[1] = 0.40
+                w[2] = 0.60
+        return w
 
     @property
     def weights(self) -> dict[str, float]:

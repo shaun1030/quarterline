@@ -413,6 +413,10 @@ def test_zero_bid_live_book_marks_at_zero_not_cost_basis():
     ledger = PaperLedger(starting_bankroll=500.0)
     ledger.record_buy("KXHIGHCHI-DEAD", "KXHIGHCHI", "no", 100.0, 0.15, 0.50)
 
+    # Fresh unpolled position (last_known_bid is None) falls back to cost basis before first book
+    val_unpolled, _, _ = ledger.mark_open_positions_at_bid({})
+    assert val_unpolled == pytest.approx(15.0)
+
     # Live orderbook where YES has active bids ($0.99) and NO has ZERO bids -> mark at $0.00!
     live_dead_ob = ParsedOrderbook(ticker="KXHIGHCHI-DEAD", ts=now, yes_bids=[(0.99, 500.0)], no_bids=[])
     val_live, upnl_live, marks_live = ledger.mark_open_positions_at_bid({"KXHIGHCHI-DEAD": live_dead_ob})
@@ -420,9 +424,9 @@ def test_zero_bid_live_book_marks_at_zero_not_cost_basis():
     assert marks_live[("KXHIGHCHI-DEAD", "no")]["bid"] == pytest.approx(0.0)
     assert upnl_live == pytest.approx(-15.50)
 
-    # Closed/missing book (ob is None) still falls back to cost basis while awaiting official settlement
+    # Once closed (ob is None), preserve last_known_bid=$0.00 instead of bouncing back up to $15.00!
     val_closed, _, _ = ledger.mark_open_positions_at_bid({})
-    assert val_closed == pytest.approx(15.0)
+    assert val_closed == pytest.approx(0.0)
 
 
 def test_same_ticker_yes_no_buy_nets_immediately():
@@ -492,6 +496,67 @@ def test_maker_buy_enforces_integer_clearing_no_fractional_dust():
     # Trade of 2.43 contracts fills exact integer 2.0 contracts
     fills_int = sim.on_public_trade({"ticker": "T-INT", "ts": now, "yes_price": 0.40, "no_price": 0.60, "count": 2.43, "taker_side": "no"})
     assert len(fills_int) == 1 and fills_int[0].contracts == pytest.approx(2.0)
+
+
+def test_ftrl_pooler_simplex_projection_prevents_over_sharpening():
+    from quarterline.brain.pooling import FTRLLogOddsPooler
+
+    pl = FTRLLogOddsPooler("KXBTCD", microstructure_only=False)
+    # Simulate corrupted unconstrained FTRL state that previously caused w_model + w_mkt = 1.430
+    pl.z[1] = -3.0
+    pl.z[2] = -4.0
+    w = pl.weights
+    assert w["logit_model"] >= 0.0 and w["logit_mkt"] >= 0.0
+    assert (w["logit_model"] + w["logit_mkt"]) == pytest.approx(1.0, abs=1e-6)
+
+    # Exact KXBTCD-26DEC1202-T47399.99 reproduction: model=83.5%, mkt=84.5% must NEVER extrapolate to 91.8%!
+    x = pl.build_vector(p_model=0.835, p_mkt=0.845, seconds_remaining=900.0)
+    p_pooled = pl.predict(x)
+    assert 0.835 <= p_pooled <= 0.845
+
+
+def test_taker_buy_enforces_integer_clearing_no_fractional_contracts():
+    from quarterline.sim.simulator import PaperExchangeSimulator
+
+    now = datetime.now(timezone.utc)
+    ledger = PaperLedger(starting_bankroll=500.0)
+    sim = PaperExchangeSimulator(ledger, latency_seconds=0.0)
+    # Fractional available depth (43.25) on best ask must clear strictly integer 43.0 contracts
+    ob = ParsedOrderbook(ticker="KXHIGHCHI-INT", ts=now, yes_bids=[(0.41, 100.0)], no_bids=[(0.58, 43.25)])
+    sim.submit_order(
+        decision_ts=now, ticker="KXHIGHCHI-INT", series_ticker="KXHIGHCHI",
+        side="yes", action="buy", order_type="taker", contracts=50.0, limit_price=0.45,
+        decision_book=ob,
+    )
+    fills = sim.on_orderbook_snapshot(ob)
+    assert len(fills) == 1
+    assert fills[0].contracts == pytest.approx(43.0)
+    assert ledger.held_contracts("KXHIGHCHI-INT", "yes") == pytest.approx(43.0)
+
+
+def test_zero_bid_tail_taker_blocked_by_logit_lcb_and_spread():
+    # Reproduces KXHIGHCHI-26DEC12-T53: ask=$0.01, bid=$0.00 (None), p*=4.6%, n_eff=25
+    mk = MarketInput(
+        ticker="KXHIGHCHI-26DEC12-T53",
+        series_ticker="KXHIGHCHI",
+        coin="CHI",
+        p_star=0.046,
+        n_eff=25.0,
+        yes_ask=0.01,
+        yes_ask_depth=200.0,
+        no_ask=1.00,
+        no_ask_depth=0.0,
+        yes_bid=None,
+        yes_bid_depth=0.0,
+        no_bid=0.99,
+        no_bid_depth=200.0,
+        seconds_remaining=83574.0,
+        kappa=0.10,
+    )
+    res = solve_joint_log_growth(cash=150.0, markets=[mk], corr_matrix=np.eye(1), kappa=0.10, num_scenarios=600, seed=42)
+    taker_buys = [a for a, _ in res.selected_actions if a.kind == "taker_buy_yes"]
+    assert len(taker_buys) == 0
+
 
 
 

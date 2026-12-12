@@ -16,6 +16,7 @@ class Position:
     contracts: float = 0.0
     avg_entry: float = 0.0
     fees_paid: float = 0.0
+    last_known_bid: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -25,10 +26,12 @@ class Position:
             "contracts": self.contracts,
             "avg_entry": self.avg_entry,
             "fees_paid": self.fees_paid,
+            "last_known_bid": self.last_known_bid,
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Position:
+        lkb = d.get("last_known_bid")
         return cls(
             ticker=str(d["ticker"]),
             series_ticker=str(d["series_ticker"]),
@@ -36,6 +39,7 @@ class Position:
             contracts=float(d["contracts"]),
             avg_entry=float(d["avg_entry"]),
             fees_paid=float(d.get("fees_paid", 0.0)),
+            last_known_bid=float(lkb) if lkb is not None else None,
         )
 
 
@@ -299,9 +303,9 @@ class PaperLedger:
         for key, pos in self.positions.items():
             ob = books.get(pos.ticker)
             if ob is None:
-                # Market is closed/awaiting settlement or not yet polled: mark at cost basis
-                # instead of $0.00 so equity snapshots never show fake vertical drops.
-                eff_bid = pos.avg_entry
+                # Market is closed/awaiting settlement or not yet polled: preserve last_known_bid
+                # (so a $0.00-bid closed market never snaps back up to phantom avg_entry cost basis).
+                eff_bid = pos.last_known_bid if pos.last_known_bid is not None else pos.avg_entry
                 val = pos.contracts * eff_bid
             else:
                 levels = ob.yes_bids if pos.side == "yes" else ob.no_bids
@@ -312,9 +316,10 @@ class PaperLedger:
                         # mark strictly at $0.00 liquidation value (never phantom cost basis!).
                         eff_bid = 0.0
                         val = 0.0
+                        pos.last_known_bid = 0.0
                     else:
                         # Both sides empty (halted/closed book awaiting official settlement)
-                        eff_bid = pos.avg_entry
+                        eff_bid = pos.last_known_bid if pos.last_known_bid is not None else pos.avg_entry
                         val = pos.contracts * eff_bid
                 else:
                     rem = pos.contracts
@@ -328,6 +333,7 @@ class PaperLedger:
                         if rem <= 1e-9:
                             break
                     eff_bid = (val / pos.contracts) if pos.contracts > 0 else 0.0
+                    pos.last_known_bid = eff_bid
             cost_basis = pos.contracts * pos.avg_entry + pos.fees_paid
             upnl = val - cost_basis
             total_val += val
